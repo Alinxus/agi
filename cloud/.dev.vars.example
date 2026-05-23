@@ -1,0 +1,6 @@
+SESSION_SECRET=replace-with-32-byte-random-secret
+WHOP_CLIENT_ID=replace-with-whop-client-id
+WHOP_CLIENT_SECRET=replace-with-whop-client-secret
+WHOP_WEBHOOK_SECRET=replace-with-whop-webhook-secret
+WHOP_API_KEY=replace-with-whop-api-key
+OPENAI_API_KEY=replace-with-openai-api-key

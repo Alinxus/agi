@@ -1,0 +1,28 @@
+{
+  "name": "@marrow/bench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "download": "tsx src/download.ts",
+    "bench": "tsx src/index.ts",
+    "bench:gaia": "tsx src/index.ts --suites gaia",
+    "bench:tau": "tsx src/index.ts --suites tau_bench",
+    "bench:swe": "tsx src/index.ts --suites swe_bench",
+    "bench:osworld": "tsx src/index.ts --suites osworld",
+    "bench:agentbench": "tsx src/index.ts --suites agentbench",
+    "bench:humaneval": "tsx src/index.ts --suites humaneval",
+    "bench:quick": "tsx src/index.ts --limit 10",
+    "leaderboard": "tsx src/leaderboard.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0",
+    "uuid": "^11.0.5"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.14",
+    "@types/uuid": "^10.0.0",
+    "tsx": "^4.22.1",
+    "typescript": "^5.7.3"
+  }
+}

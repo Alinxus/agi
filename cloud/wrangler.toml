@@ -1,0 +1,26 @@
+name = "marrow-cloud"
+main = "src/index.ts"
+compatibility_date = "2026-05-22"
+workers_dev = true
+
+[vars]
+APP_ORIGIN = "http://localhost:7700"
+PUBLIC_BASE_URL = "https://marrow-cloud.alameencodes.workers.dev"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEEPGRAM_BASE_URL = "https://api.deepgram.com"
+DEFAULT_PLAN_SLUG = "free"
+FIREBASE_PROJECT_ID = "marrow-8d91e"
+# Set FIREBASE_WEB_API_KEY as a Worker secret or var from Firebase project settings.
+
+[[d1_databases]]
+binding = "DB"
+database_name = "marrow_cloud"
+database_id = "97a415b9-2964-4803-95a0-1dbdf49148e0"
+
+# Add these with `wrangler secret put ...`; never commit real values:
+# SESSION_SECRET
+# FIREBASE_WEB_API_KEY
+# WHOP_WEBHOOK_SECRET
+# WHOP_API_KEY
+# OPENAI_API_KEY
+# DEEPGRAM_API_KEY

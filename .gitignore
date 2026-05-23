@@ -1,0 +1,45 @@
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+*.log
+*.err.log
+*.out.log
+*.tmp
+*.env
+*.env.local
+*.env.development
+*.env.test
+*.tsbuildinfo
+
+# generated local artifacts
+bench/data/
+bench/results/
+release/
+release-msix/
+release-macos/
+release-macos-builder/
+**/bin/
+**/obj/
+sidecar.log
+sidecar_err.log
+
+# docs we intentionally don't track in this repo snapshot
+AGENTS.md
+README.md
+THIRD_PARTY_NOTICES.md
+**/README.md
+**/THIRD_PARTY_NOTICES.md
+
+# odd temp logfile name observed on Windows
+brain/CUserspcAppDataLocalTempmarrow_brain.log
+
+# keep markdown generally tracked; remove the over-broad ignores below
+# .md
+# *.mdx
+# *.md
+*.zip
+*.tar.gz
+*.tgz
+*.exe
+*.dll

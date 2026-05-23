@@ -1,0 +1,263 @@
+<Window x:Class="Marrow.UI.TeachWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Marrow Lesson"
+        Width="400"
+        SizeToContent="Height"
+        Background="Transparent"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="Manual"
+        Topmost="True">
+
+    <!-- Outer margin for drop shadow breathing room -->
+    <Border x:Name="RootBorder"
+            Margin="20"
+            Background="#F00C0C0D"
+            BorderBrush="#17FFFFFF"
+            BorderThickness="1"
+            CornerRadius="12"
+            RenderTransformOrigin="0.5,0.0">
+        <Border.RenderTransform>
+            <ScaleTransform x:Name="RootScale" ScaleX="1" ScaleY="1"/>
+        </Border.RenderTransform>
+        <Border.Effect>
+            <DropShadowEffect Color="Black" BlurRadius="40"
+                              ShadowDepth="0" Opacity="0.6"/>
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>  <!-- Header: topic badge + step counter + close -->
+                <RowDefinition Height="Auto"/>  <!-- Progress track -->
+                <RowDefinition Height="Auto"/>  <!-- Step title -->
+                <RowDefinition Height="Auto"/>  <!-- Content -->
+                <RowDefinition Height="Auto"/>  <!-- Quiz choices -->
+                <RowDefinition Height="Auto"/>  <!-- Feedback / hint -->
+                <RowDefinition Height="Auto"/>  <!-- Nav buttons -->
+            </Grid.RowDefinitions>
+
+            <!-- ── Header ── -->
+            <Grid Grid.Row="0" Margin="18,16,14,10" MouseLeftButtonDown="Header_MouseLeftButtonDown" Cursor="SizeAll">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="7" Height="7" Margin="0,0,7,0" VerticalAlignment="Center">
+                        <Ellipse.Fill><SolidColorBrush x:Name="AccentDot" Color="#7C7CFF"/></Ellipse.Fill>
+                    </Ellipse>
+                    <TextBlock x:Name="TopicLabel"
+                               Foreground="#7C7CFF"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               FontFamily="Segoe UI Variable, Segoe UI"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"
+                               MaxWidth="240"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="StepCounter"
+                               Foreground="#505055"
+                               FontSize="11"
+                               FontFamily="Segoe UI Variable, Segoe UI"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0"/>
+                    <Button x:Name="CloseBtn"
+                            Click="CloseBtn_Click"
+                            Width="20" Height="20"
+                            Padding="0"
+                            Cursor="Hand"
+                            ToolTip="Close lesson"
+                            Background="Transparent"
+                            BorderThickness="0">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="Transparent" CornerRadius="4">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Style>
+                        <TextBlock Text="✕" Foreground="#505055" FontSize="11"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <!-- ── Progress track ── -->
+            <Grid Grid.Row="1" Margin="18,0,18,14" Height="3">
+                <Border Background="#1E1E22" CornerRadius="2"/>
+                <Border x:Name="ProgressFill"
+                        HorizontalAlignment="Left"
+                        Background="#7C7CFF"
+                        CornerRadius="2"
+                        Width="0"/>
+            </Grid>
+
+            <!-- ── Step type badge (quiz / demo) ── -->
+            <Border x:Name="TypeBadge"
+                    Grid.Row="2"
+                    Margin="18,0,18,6"
+                    HorizontalAlignment="Left"
+                    CornerRadius="4"
+                    Padding="7,2"
+                    Visibility="Collapsed">
+                <TextBlock x:Name="TypeLabel"
+                           FontSize="10"
+                           FontWeight="SemiBold"
+                           FontFamily="Segoe UI Variable, Segoe UI"/>
+            </Border>
+
+            <!-- ── Step title ── -->
+            <TextBlock x:Name="StepTitle"
+                       Grid.Row="2"
+                       Margin="18,0,18,8"
+                       Foreground="#F0F0F2"
+                       FontSize="15"
+                       FontWeight="SemiBold"
+                       FontFamily="Segoe UI Variable, Segoe UI"
+                       TextWrapping="Wrap"/>
+
+            <!-- ── Content ── -->
+            <TextBlock x:Name="StepContent"
+                       Grid.Row="3"
+                       Margin="18,0,18,16"
+                       Foreground="#9090A0"
+                       FontSize="13"
+                       LineHeight="20"
+                       FontFamily="Segoe UI Variable, Segoe UI"
+                       TextWrapping="Wrap"/>
+
+            <!-- ── Quiz choices ── -->
+            <UniformGrid x:Name="ChoicesGrid"
+                         Grid.Row="4"
+                         Columns="2"
+                         Margin="18,0,18,12"
+                         Visibility="Collapsed"/>
+
+            <!-- ── Feedback / hint ── -->
+            <Border x:Name="FeedbackBorder"
+                    Grid.Row="5"
+                    Margin="18,0,18,12"
+                    CornerRadius="8"
+                    Padding="12,8"
+                    Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="FeedbackIcon"
+                               FontSize="13"
+                               Margin="0,0,8,0"
+                               VerticalAlignment="Top"/>
+                    <TextBlock x:Name="FeedbackText"
+                               FontSize="12"
+                               FontFamily="Segoe UI Variable, Segoe UI"
+                               TextWrapping="Wrap"
+                               VerticalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+
+            <!-- ── Navigation ── -->
+            <Grid Grid.Row="6" Margin="18,0,18,18">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <Button x:Name="PrevBtn"
+                        Click="PrevBtn_Click"
+                        HorizontalAlignment="Left"
+                        Visibility="Collapsed"
+                        Cursor="Hand"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="0">
+                    <Button.Style>
+                        <Style TargetType="Button">
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border Background="Transparent">
+                                            <ContentPresenter/>
+                                        </Border>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </Button.Style>
+                    <TextBlock Text="← Back"
+                               Foreground="#505055"
+                               FontSize="13"
+                               FontFamily="Segoe UI Variable, Segoe UI"
+                               VerticalAlignment="Center"/>
+                </Button>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="SkipBtn"
+                            Click="SkipBtn_Click"
+                            Margin="0,0,10,0"
+                            Cursor="Hand"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="0">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="Transparent">
+                                                <ContentPresenter/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Style>
+                        <TextBlock Text="Skip"
+                                   Foreground="#505055"
+                                   FontSize="13"
+                                   FontFamily="Segoe UI Variable, Segoe UI"
+                                   VerticalAlignment="Center"/>
+                    </Button>
+
+                    <Button x:Name="NextBtn"
+                            Click="NextBtn_Click"
+                            Padding="18,9"
+                            Cursor="Hand"
+                            BorderThickness="0">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="NextBorder"
+                                                    Background="{TemplateBinding Background}"
+                                                    CornerRadius="7"
+                                                    Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Style>
+                        <TextBlock x:Name="NextLabel"
+                                   Text="Next →"
+                                   Foreground="White"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   FontFamily="Segoe UI Variable, Segoe UI"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

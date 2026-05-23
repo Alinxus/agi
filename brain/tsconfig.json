@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "outDir": "dist",
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "paths": {
+      "@marrow/protocol": ["../protocol/types.ts"]
+    },
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*", "../protocol/**/*"],
+  "exclude": ["node_modules", "dist"]
+}

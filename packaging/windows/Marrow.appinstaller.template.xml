@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Template for Marrow's Windows production update entrypoint.
+
+  Replace {{...}} placeholders during the MSIX packaging step. The stable URL
+  for this file should not change between releases; App Installer uses it to
+  discover newer package versions.
+-->
+<AppInstaller
+  xmlns="http://schemas.microsoft.com/appx/appinstaller/2021"
+  Version="{{VERSION_4_PART}}"
+  Uri="{{APPINSTALLER_URL}}">
+  <MainPackage
+    Name="{{PACKAGE_NAME}}"
+    Publisher="{{PUBLISHER_DN}}"
+    Version="{{VERSION_4_PART}}"
+    ProcessorArchitecture="{{PROCESSOR_ARCHITECTURE}}"
+    Uri="{{MSIX_URL}}" />
+  <UpdateSettings>
+    <OnLaunch HoursBetweenUpdateChecks="0" ShowPrompt="true" UpdateBlocksActivation="false" />
+    <AutomaticBackgroundTask />
+    <ForceUpdateFromAnyVersion>true</ForceUpdateFromAnyVersion>
+  </UpdateSettings>
+</AppInstaller>
