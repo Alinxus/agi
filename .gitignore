@@ -30,6 +30,7 @@ README.md
 THIRD_PARTY_NOTICES.md
 **/README.md
 **/THIRD_PARTY_NOTICES.md
+!/README.md
 
 # odd temp logfile name observed on Windows
 brain/CUserspcAppDataLocalTempmarrow_brain.log
