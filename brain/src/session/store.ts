@@ -7,6 +7,7 @@ import { join } from "path"
 import { homedir } from "os"
 import type { Message } from "../../../protocol/types.js"
 import { config } from "../config.js"
+import { messagesBytes, perfLog, stripImageParts } from "../perf.js"
 
 const SESSIONS_DIR = join(homedir(), ".marrow", "sessions")
 
@@ -24,7 +25,7 @@ function loadLocal(sessionId: string): Message[] {
   try {
     const path = localPath(sessionId)
     if (!existsSync(path)) return []
-    return JSON.parse(readFileSync(path, "utf-8")) as Message[]
+    return stripImageParts(JSON.parse(readFileSync(path, "utf-8")) as Message[])
   } catch {
     return []
   }
@@ -34,8 +35,13 @@ function saveLocal(sessionId: string, messages: Message[]): void {
   try {
     ensureDir()
     // Keep last 200 messages per session to avoid unbounded growth
-    const trimmed = messages.slice(-200)
+    const trimmed = stripImageParts(messages).slice(-200)
     writeFileSync(localPath(sessionId), JSON.stringify(trimmed))
+    perfLog("session.save.local", {
+      sessionId,
+      messages: trimmed.length,
+      bytes: messagesBytes(trimmed),
+    })
   } catch (err) {
     console.error("[session] Failed to save locally:", err)
   }
@@ -79,8 +85,9 @@ async function loadRetain(sessionId: string): Promise<Message[] | null> {
 async function saveRetain(sessionId: string, messages: Message[]): Promise<void> {
   if (!config.retainDbApiKey) return
   try {
+    const trimmed = stripImageParts(messages).slice(-200)
     await retainRequest("POST", "/records", {
-      content: JSON.stringify(messages),
+      content: JSON.stringify(trimmed),
       metadata: {
         tags: [`session:${sessionId}`],
         type: "session",
@@ -98,7 +105,7 @@ async function saveRetain(sessionId: string, messages: Message[]): Promise<void>
 export async function loadSession(sessionId: string): Promise<Message[]> {
   // Try RetainDB first (more recent), fall back to local
   const remote = await loadRetain(sessionId)
-  if (remote) return remote
+  if (remote) return stripImageParts(remote)
   return loadLocal(sessionId)
 }
 

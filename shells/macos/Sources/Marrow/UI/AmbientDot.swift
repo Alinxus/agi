@@ -92,9 +92,9 @@ final class AmbientDotVM: ObservableObject {
         case .toolDone:
             toolActivity = ""
 
-        case .proactiveSurface(let text, _, _, _):
-            messages.append(MarrowMessage(role: .assistant, content: text))
-            if !isExpanded { AmbientDotController.sharedInstance?.expand() }
+        case .proactiveSurface(_, _, _, _):
+            // Proactive surfaces stay in the banner/island lane unless the user opens them.
+            break
 
         case .statusUpdate:
             dotState = .thinking
@@ -122,9 +122,19 @@ final class AmbientDotVM: ObservableObject {
             isBusy = false
             if !isExpanded { AmbientDotController.sharedInstance?.expand() }
 
-        case .approvalRequest(let cmd, let reason):
-            question = "Approval required: \(reason)\n\n\(cmd)"
-            choices = ["Allow", "Block"]
+        case .approvalRequest(let cmd, let reason, let title, let summary, let risk, _, let sideEffects, let dataInvolved, let rollback, let verification, let approveLabel):
+            question = Self.formatApprovalReview(
+                cmd: cmd,
+                reason: reason,
+                title: title,
+                summary: summary,
+                risk: risk,
+                sideEffects: sideEffects,
+                dataInvolved: dataInvolved,
+                rollback: rollback,
+                verification: verification
+            )
+            choices = [approveLabel.isEmpty ? "Approve" : approveLabel, "Block"]
             isApproval = true
             isBusy = false
             if !isExpanded { AmbientDotController.sharedInstance?.expand() }
@@ -145,6 +155,43 @@ final class AmbientDotVM: ObservableObject {
             break
         }
     }
+
+    private static func formatApprovalReview(
+        cmd: String,
+        reason: String,
+        title: String,
+        summary: String,
+        risk: String,
+        sideEffects: [String],
+        dataInvolved: [String],
+        rollback: String,
+        verification: String
+    ) -> String {
+        var lines = [
+            title.isEmpty ? "Review action" : title,
+            "Risk: \(risk)",
+            "",
+            summary.isEmpty ? cmd : summary,
+        ]
+        if !reason.isEmpty {
+            lines += ["", "Why approval is needed: \(reason)"]
+        }
+        if !dataInvolved.isEmpty {
+            lines += ["", "Data involved:"]
+            lines += dataInvolved.map { "- \($0)" }
+        }
+        if !sideEffects.isEmpty {
+            lines += ["", "What may happen:"]
+            lines += sideEffects.map { "- \($0)" }
+        }
+        if !rollback.isEmpty {
+            lines += ["", "Rollback: \(rollback)"]
+        }
+        if !verification.isEmpty {
+            lines += ["", "Verification: \(verification)"]
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 // MARK: — Controller
@@ -157,9 +204,8 @@ final class AmbientDotController {
     private var hotKeyRef: EventHotKeyRef?
     private let vm = AmbientDotVM.shared
 
-    private let margin: CGFloat = 20
-    private let dotSize = NSSize(width: 56, height: 56)
-    private let cardSize = NSSize(width: 360, height: 520)
+    private let margin: CGFloat = 14
+    private let cardSize = NSSize(width: 420, height: 560)
 
     func setup() {
         buildPanel()
@@ -177,9 +223,9 @@ final class AmbientDotController {
     }
 
     func collapse() {
-        guard let panel, let screen = NSScreen.main else { return }
+        guard let panel else { return }
         vm.isExpanded = false
-        panel.setFrame(collapsedFrame(screen.visibleFrame), display: true, animate: true)
+        panel.orderOut(nil)
     }
 
     func setDotState(_ state: DotState) { vm.dotState = state }
@@ -188,7 +234,7 @@ final class AmbientDotController {
 
     private func buildPanel() {
         guard let screen = NSScreen.main else { return }
-        let frame = collapsedFrame(screen.visibleFrame)
+        let frame = expandedFrame(screen.visibleFrame)
 
         let panel = NSPanel(
             contentRect: frame,
@@ -200,7 +246,7 @@ final class AmbientDotController {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = false
+        panel.hasShadow = true
         panel.isMovable = false
 
         let hostingView = NSHostingView(
@@ -210,27 +256,19 @@ final class AmbientDotController {
         hostingView.autoresizingMask = [.width, .height]
         panel.contentView = hostingView
 
-        panel.orderFrontRegardless()
         self.panel = panel
     }
 
     // MARK: — Frame helpers
 
-    private func collapsedFrame(_ screen: NSRect) -> NSRect {
-        NSRect(
-            x: screen.maxX - dotSize.width - margin,
-            y: screen.minY + margin,
-            width: dotSize.width,
-            height: dotSize.height
-        )
-    }
-
     private func expandedFrame(_ screen: NSRect) -> NSRect {
+        let width = min(cardSize.width, screen.width - (margin * 2))
+        let height = min(cardSize.height, screen.height - 72)
         NSRect(
-            x: screen.maxX - cardSize.width - margin,
-            y: screen.minY + margin,
-            width: cardSize.width,
-            height: cardSize.height
+            x: screen.midX - width / 2,
+            y: screen.maxY - height - 52,
+            width: width,
+            height: height
         )
     }
 
@@ -270,64 +308,22 @@ struct AmbientDotRootView: View {
     let controller: AmbientDotController
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .top) {
             if vm.isExpanded {
                 CardView(vm: vm)
-                    .padding(.bottom, 56)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .transition(.asymmetric(
-                        insertion: .scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity),
-                        removal:   .scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity)
+                        insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity),
+                        removal: .scale(scale: 0.96, anchor: .top).combined(with: .opacity)
                     ))
             }
-
-            DotButton(dotState: vm.dotState) { controller.toggle() }
-                .frame(width: 56, height: 56)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: vm.isExpanded)
     }
 }
 
 // MARK: — Dot button
-
-struct DotButton: View {
-    let dotState: DotState
-    let action: () -> Void
-
-    @State private var glowing = false
-
-    var dotColor: Color {
-        switch dotState {
-        case .idle:      return Color(white: 0.28)
-        case .listening: return .blue
-        case .thinking:  return .purple
-        case .speaking:  return Color(red: 0.2, green: 0.75, blue: 0.45)
-        }
-    }
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                if dotState != .idle {
-                    Circle()
-                        .fill(dotColor.opacity(0.25))
-                        .frame(width: 40, height: 40)
-                        .scaleEffect(glowing ? 1.35 : 1.0)
-                        .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: glowing)
-                }
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 24, height: 24)
-                    .shadow(color: dotColor.opacity(0.5), radius: dotState == .idle ? 0 : 6)
-            }
-            .frame(width: 44, height: 44)
-        }
-        .buttonStyle(.plain)
-        .onAppear { glowing = dotState != .idle }
-        .onChange(of: dotState) { newState in glowing = newState != .idle }
-    }
-}
 
 // MARK: — Card
 

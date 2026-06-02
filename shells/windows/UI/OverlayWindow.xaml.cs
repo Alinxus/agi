@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
@@ -10,6 +11,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Marrow.Brain;
 using Marrow.Context;
+using Marrow.Services;
 using Color = System.Windows.Media.Color;
 
 namespace Marrow.UI;
@@ -331,7 +333,76 @@ public sealed partial class OverlayWindow : Window
         _ = Task.Run(async () =>
         {
             await foreach (var evt in _client.Events.ReadAllAsync())
+            {
+                if (TryHandleBackgroundEvent(evt)) continue;
                 _ = Dispatcher.BeginInvoke(() => HandleEvent(evt));
+            }
+        });
+    }
+
+    private bool TryHandleBackgroundEvent(BrainEvent evt)
+    {
+        switch (evt)
+        {
+            case BrainEvent.TtsChunk tts:
+                AudioPlayer.PlayWav(tts.Data);
+                return true;
+
+            case BrainEvent.TtsDone done:
+                if (done.Cancelled) AudioPlayer.Stop();
+                return true;
+
+            case BrainEvent.AutomationAction action:
+                _ = Task.Run(async () =>
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(action.PayloadJson);
+                    await new AutomationExecutor().ExecuteAsync(doc.RootElement);
+                });
+                return true;
+
+            case BrainEvent.ScreenshotRequest req:
+                HandleScreenshotRequest(req);
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private void HandleScreenshotRequest(BrainEvent.ScreenshotRequest req)
+    {
+        _ = Task.Run(async () =>
+        {
+            var sw = Stopwatch.StartNew();
+            using var capture = new ScreenCapture();
+            var (b64, w, h) = await capture.CaptureAsync(req.WithGrid, req.GridColumns, req.GridRows, req.Quality, req.MaxDimension);
+            var ocrSource = b64;
+            string ocrText = "";
+            if (req.IncludeOcr && req.WithGrid)
+            {
+                var (rawB64, _, _) = await capture.CaptureAsync(false, req.GridColumns, req.GridRows, req.Quality, req.MaxDimension);
+                ocrSource = rawB64;
+            }
+            if (req.IncludeOcr)
+            {
+                var png = Convert.FromBase64String(ocrSource);
+                ocrText = await OcrHelper.ExtractTextAsync(png);
+            }
+            PerfLog.Write("windows.screenshot", new
+            {
+                req.RequestId,
+                req.Quality,
+                req.WithGrid,
+                req.IncludeOcr,
+                width = w,
+                height = h,
+                base64Chars = b64.Length,
+                ocrChars = ocrText.Length,
+                durationMs = sw.ElapsedMilliseconds
+            });
+            await _client.SendAsync("screenshot_response",
+                new { requestId = req.RequestId, data = b64, width = w, height = h, ocrText, gridAnnotated = req.WithGrid });
+            MemoryGuard.NoteLargeTransfer(b64.Length + ocrSource.Length + ocrText.Length);
         });
     }
 
@@ -353,8 +424,8 @@ public sealed partial class OverlayWindow : Window
                 break;
 
             case BrainEvent.AssistantDone done:
-                // If chunks were wiped by a mid-stream proactive, restore from server's final text
-                if (string.IsNullOrEmpty(_responseText) && !string.IsNullOrEmpty(done.Text))
+                // Server final text is sanitized; replace streamed draft if cleanup changed it.
+                if (!string.IsNullOrWhiteSpace(done.Text) && _responseText.Trim() != done.Text.Trim())
                 {
                     SetResponseText(done.Text);
                     _hasResponse = true;
@@ -406,6 +477,10 @@ public sealed partial class OverlayWindow : Window
                 AudioPlayer.PlayWav(tts.Data);
                 break;
 
+            case BrainEvent.TtsDone done:
+                if (done.Cancelled) AudioPlayer.Stop();
+                break;
+
             case BrainEvent.AutomationAction action:
                 _ = Task.Run(async () =>
                 {
@@ -415,21 +490,7 @@ public sealed partial class OverlayWindow : Window
                 break;
 
             case BrainEvent.ScreenshotRequest req:
-                _ = Task.Run(async () =>
-                {
-                    using var capture = new ScreenCapture();
-                    var (b64, w, h) = await capture.CaptureAsync(req.WithGrid, req.GridColumns, req.GridRows);
-                    var ocrSource = b64;
-                    if (req.WithGrid)
-                    {
-                        var (rawB64, _, _) = await capture.CaptureAsync();
-                        ocrSource = rawB64;
-                    }
-                    var png = Convert.FromBase64String(ocrSource);
-                    var ocrText = await OcrHelper.ExtractTextAsync(png);
-                    await _client.SendAsync("screenshot_response",
-                        new { requestId = req.RequestId, data = b64, width = w, height = h, ocrText, gridAnnotated = req.WithGrid });
-                });
+                HandleScreenshotRequest(req);
                 break;
 
             case BrainEvent.StatusUpdate status:

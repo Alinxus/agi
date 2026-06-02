@@ -8,7 +8,8 @@ param(
   [string]$ArtifactBaseUrl = "",
   [string]$MinSupportedVersion = "",
   [int]$RolloutPercent = 100,
-  [string]$NotesFile = ""
+  [string]$NotesFile = "",
+  [switch]$BundleLocalBrain
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,13 +72,17 @@ function SqlQuote([string]$value) {
   return "'" + $value.Replace("'", "''") + "'"
 }
 
-Write-Host "==> Building brain"
-Push-Location $brain
-if (-not (Test-Path (Join-Path $brain "node_modules"))) {
-  npm ci
+if ($BundleLocalBrain) {
+  Write-Host "==> Building local brain fallback"
+  Push-Location $brain
+  if (-not (Test-Path (Join-Path $brain "node_modules"))) {
+    npm ci
+  }
+  npm run build
+  Pop-Location
+} else {
+  Write-Host "==> Cloud-only package: skipping local Node brain bundle"
 }
-npm run build
-Pop-Location
 
 Write-Host "==> Publishing Windows shell"
 Push-Location $shell
@@ -120,31 +125,33 @@ if (Test-Path (Join-Path $root "THIRD_PARTY_NOTICES.md")) {
   Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.md") $stage -Force
 }
 
-$bundleBrain = Join-Path $stage "brain"
-New-Item -ItemType Directory -Path $bundleBrain | Out-Null
-Copy-Dir (Join-Path $brain "dist") (Join-Path $bundleBrain "dist")
-Copy-Dir (Join-Path $brain "skills") (Join-Path $bundleBrain "skills")
-$compiledSkillDir = Join-Path $bundleBrain "dist/brain/skills"
-Copy-Dir (Join-Path $brain "skills") $compiledSkillDir
-if (Test-Path (Join-Path $root "browser_sidecar.py")) {
-  Copy-Item (Join-Path $root "browser_sidecar.py") (Join-Path $bundleBrain "dist/browser_sidecar.py") -Force
-}
-Copy-Item (Join-Path $brain "package.json") $bundleBrain -Force
-Copy-Item (Join-Path $brain "package-lock.json") $bundleBrain -Force
-if (Test-Path (Join-Path $brain ".env.example")) {
-  Copy-Item (Join-Path $brain ".env.example") $bundleBrain -Force
-}
+if ($BundleLocalBrain) {
+  $bundleBrain = Join-Path $stage "brain"
+  New-Item -ItemType Directory -Path $bundleBrain | Out-Null
+  Copy-Dir (Join-Path $brain "dist") (Join-Path $bundleBrain "dist")
+  Copy-Dir (Join-Path $brain "skills") (Join-Path $bundleBrain "skills")
+  $compiledSkillDir = Join-Path $bundleBrain "dist/brain/skills"
+  Copy-Dir (Join-Path $brain "skills") $compiledSkillDir
+  if (Test-Path (Join-Path $root "browser_sidecar.py")) {
+    Copy-Item (Join-Path $root "browser_sidecar.py") (Join-Path $bundleBrain "dist/browser_sidecar.py") -Force
+  }
+  Copy-Item (Join-Path $brain "package.json") $bundleBrain -Force
+  Copy-Item (Join-Path $brain "package-lock.json") $bundleBrain -Force
+  if (Test-Path (Join-Path $brain ".env.example")) {
+    Copy-Item (Join-Path $brain ".env.example") $bundleBrain -Force
+  }
 
-Write-Host "==> Installing production brain dependencies"
-Push-Location $bundleBrain
-npm install --omit=dev
-Pop-Location
+  Write-Host "==> Installing production brain dependencies"
+  Push-Location $bundleBrain
+  npm install --omit=dev
+  Pop-Location
 
-Write-Host "==> Bundling Node runtime"
-$nodeExe = (Get-Command node.exe -ErrorAction Stop).Source
-$nodeDir = Join-Path $bundleBrain "node"
-New-Item -ItemType Directory -Path $nodeDir -Force | Out-Null
-Copy-Item $nodeExe (Join-Path $nodeDir "node.exe") -Force
+  Write-Host "==> Bundling Node runtime"
+  $nodeExe = (Get-Command node.exe -ErrorAction Stop).Source
+  $nodeDir = Join-Path $bundleBrain "node"
+  New-Item -ItemType Directory -Path $nodeDir -Force | Out-Null
+  Copy-Item $nodeExe (Join-Path $nodeDir "node.exe") -Force
+}
 
 $installScript = @'
 param(
@@ -250,7 +257,7 @@ Recommended install:
 1. Double-click Marrow-Setup-$Version-windows-$Runtime.exe.
 2. If Windows SmartScreen appears, choose More info -> Run anyway.
 3. Marrow installs to %LOCALAPPDATA%\Marrow and creates Desktop/Start Menu shortcuts.
-4. On first launch, fill in at least one model provider key in Settings.
+4. On first launch, sign in to Marrow Cloud from Settings.
 5. Use Ctrl+Alt+Space as push-to-talk. Release the keys when you are done speaking.
 6. Right-click the Marrow tray icon for Settings or Quit.
 
@@ -258,7 +265,7 @@ Portable zip mode:
 1. Unzip the whole Marrow folder.
 2. Double-click Marrow.exe, or run Install-Marrow.ps1 to copy it to %LOCALAPPDATA%\Marrow.
 3. If Windows SmartScreen appears, choose More info -> Run anyway.
-4. On first launch, fill in at least one model provider key in Settings.
+4. On first launch, sign in to Marrow Cloud from Settings.
 5. Use Ctrl+Alt+Space as push-to-talk. Release the keys when you are done speaking.
 6. Right-click the Marrow tray icon for Settings or Quit.
 
@@ -295,17 +302,17 @@ Marrow stores user secrets locally at:
 Personal instructions are stored at:
   %USERPROFILE%\.marrow\custom_capabilities.md
 
-Skills live inside this bundle at:
-  brain\skills
+Production builds use the Marrow Cloud brain. Local brain fallback skills are
+included only when the package is built with -BundleLocalBrain.
 
 After changing Settings while Marrow is already running, quit and reopen Marrow so
-the local brain reloads the updated environment.
+the cloud connection reloads the updated device session.
 
 Security notes
 --------------
 
 - Do not share a zip that already contains your own .env or API keys.
-- Marrow runs locally and listens on ws://localhost:7700.
+- Marrow connects to Marrow Cloud by default.
 - Email sends, calendar writes, external messages, purchases, deletes, and other
   sensitive actions should require explicit review before they happen.
 
@@ -315,7 +322,8 @@ Troubleshooting
 - If Marrow does not start, check:
   %USERPROFILE%\.marrow\crash.log
 - If voice does not work, confirm your microphone permission and Deepgram/OpenAI key.
-- If the brain is offline, quit Marrow from the tray and reopen Marrow.exe.
+- If the brain is offline, confirm sign-in in Settings, then quit Marrow from the
+  tray and reopen Marrow.exe.
 "@
 Set-Content -Path (Join-Path $stage "instructions.txt") -Value $instructions -Encoding UTF8
 Set-Content -Path (Join-Path $stage "README.txt") -Value $instructions -Encoding UTF8

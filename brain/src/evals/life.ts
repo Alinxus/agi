@@ -1,6 +1,6 @@
 // Run with: npm run eval:life
 
-import { structureConversationText, saveStructuredConversation, updateGoalsFromText } from "../life/structuring.js"
+import { autoCaptureLifeTurn, structureConversationText, saveStructuredConversation, updateGoalsFromText } from "../life/structuring.js"
 import { suggestFollowupQuestion } from "../life/followup.js"
 import { createGoal, getDb, listActionItems, listStructuredConversations, recordScreenActivity, searchScreenActivity } from "../spine/db.js"
 
@@ -8,8 +8,11 @@ function cleanup(): void {
   const db = getDb()
   db.prepare("DELETE FROM screen_activity WHERE source = 'eval'").run()
   db.prepare("DELETE FROM goals WHERE reasoning = 'eval'").run()
+  db.prepare("DELETE FROM goals WHERE reasoning = 'auto-captured from conversation' AND title LIKE '%launch beta%'").run()
   db.prepare("DELETE FROM structured_conversations WHERE transcript LIKE '%review the lease tomorrow%' OR transcript LIKE '%recorded 3 videos%'").run()
+  db.prepare("DELETE FROM structured_conversations WHERE transcript LIKE '%launch beta%'").run()
   db.prepare("DELETE FROM action_items WHERE source = 'conversation:audio' AND description LIKE '%review the lease%'").run()
+  db.prepare("DELETE FROM action_items WHERE source = 'conversation:chat' AND description LIKE '%email testers%'").run()
 }
 
 cleanup()
@@ -67,6 +70,21 @@ const cases = [
       })
       const updates = updateGoalsFromText("I recorded 3 videos for the videos goal today.")
       return updates.some((u) => u.goalId === id && u.newValue >= 3)
+    },
+  },
+  {
+    name: "auto-capture-chat-turn-saves-life-memory",
+    run: () => {
+      const saved = autoCaptureLifeTurn({
+        userText: "My goal is to launch beta and I need to email testers tomorrow.",
+        assistantText: "Good. I'll help you stage the beta checklist and tester email.",
+        source: "chat",
+        persistMemory: false,
+      })
+      return !!saved &&
+        saved.conversationId.length > 0 &&
+        saved.actionItemIds.length > 0 &&
+        saved.goalIds.length > 0
     },
   },
   {

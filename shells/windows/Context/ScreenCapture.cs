@@ -4,6 +4,7 @@
 
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -30,7 +31,12 @@ public sealed class ScreenCapture : IDisposable
 
     public void Initialize() { }
 
-    public Task<(string Base64, int Width, int Height)> CaptureAsync(bool withGrid = false, int gridColumns = 64, int gridRows = 36)
+    public Task<(string Base64, int Width, int Height)> CaptureAsync(
+        bool withGrid = false,
+        int gridColumns = 64,
+        int gridRows = 36,
+        string quality = "high",
+        int maxDimension = 0)
     {
         // Physical pixel dimensions — correct regardless of display scaling
         int width  = GetSystemMetrics(SM_CXSCREEN);
@@ -44,14 +50,20 @@ public sealed class ScreenCapture : IDisposable
         try
         {
             BitBlt(memDC, 0, 0, width, height, screenDC, 0, 0, SRCCOPY);
-            using var bmp = Image.FromHbitmap(hBitmap);
+            using var full = Image.FromHbitmap(hBitmap);
             if (withGrid)
             {
-                DrawInternalGrid(bmp, gridColumns, gridRows);
+                DrawInternalGrid(full, gridColumns, gridRows);
             }
+
+            using var resized = ShouldDownscale(quality, withGrid, full.Width, full.Height, maxDimension)
+                ? ResizeToMaxDimension(full, maxDimension)
+                : null;
+            var output = resized ?? full;
+
             using var ms  = new MemoryStream();
-            bmp.Save(ms, ImageFormat.Png);
-            return Task.FromResult((Convert.ToBase64String(ms.ToArray()), width, height));
+            output.Save(ms, ImageFormat.Png);
+            return Task.FromResult((Convert.ToBase64String(ms.ToArray()), output.Width, output.Height));
         }
         finally
         {
@@ -63,6 +75,28 @@ public sealed class ScreenCapture : IDisposable
     }
 
     public void Dispose() { }
+
+    private static bool ShouldDownscale(string quality, bool withGrid, int width, int height, int maxDimension)
+    {
+        if (withGrid) return false;
+        if (!string.Equals(quality, "low", StringComparison.OrdinalIgnoreCase)) return false;
+        if (maxDimension <= 0) return false;
+        return Math.Max(width, height) > maxDimension;
+    }
+
+    private static Bitmap ResizeToMaxDimension(Image source, int maxDimension)
+    {
+        var scale = Math.Min(maxDimension / (double)source.Width, maxDimension / (double)source.Height);
+        var width = Math.Max(1, (int)Math.Round(source.Width * scale));
+        var height = Math.Max(1, (int)Math.Round(source.Height * scale));
+        var dest = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        using var g = Graphics.FromImage(dest);
+        g.CompositingQuality = CompositingQuality.HighSpeed;
+        g.InterpolationMode = InterpolationMode.Bilinear;
+        g.SmoothingMode = SmoothingMode.HighSpeed;
+        g.DrawImage(source, 0, 0, width, height);
+        return dest;
+    }
 
     private static void DrawInternalGrid(Image bmp, int columnsInput, int rowsInput)
     {

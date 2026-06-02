@@ -43,7 +43,9 @@ import { viewSkill, saveSkill, listSkills, searchSkills, editSkill, runSkill } f
 import { config } from "../config.js"
 import { executeUndo, pushUndo, peekUndo } from "../trust/undo.js"
 import { upsertActionContract } from "../spine/db.js"
-import { getActionContract, wrapToolResult } from "./action_schema.js"
+import { getActionContract } from "./action_schema.js"
+import { buildToolRegistry } from "./registry.js"
+import { ToolRunner, type ToolCallRequest } from "./runner.js"
 
 export { setScreenshotRequester } from "./screen.js"
 export { setActionExecutor } from "./automation.js"
@@ -142,7 +144,7 @@ const DOMAIN_TOOL_NAMES: Array<{ test: RegExp; names: string[] }> = [
   },
   {
     test: /\b(web|browser|site|url|link|search|google|page|form|download|scrape|internet|online)\b/i,
-    names: ["open_url", "web_search", "browser_use", "browser_use_health", "browse_cli", "operator_start", "browser_navigate", "browser_extract", "browser_screenshot", "browser_url"],
+    names: ["open_url", "web_search", "web_research", "browser_use", "browser_state", "browser_use_health", "browse_cli", "operator_start", "browser_navigate", "browser_extract", "browser_screenshot", "browser_url"],
   },
   {
     test: /\b(browse\.sh|browse cli|browser skill|browser skills|selector|xhr|network trace|console trace|browserbase|cloud browser|captcha|residential proxy)\b/i,
@@ -396,6 +398,12 @@ const TOOL_RISK: Record<string, RiskLevel> = {
   mission: "medium",
 }
 
+export const toolRegistry = buildToolRegistry(allToolDefinitions, TOOL_RISK)
+
+export function getToolMetadata(name: string) {
+  return toolRegistry.get(name)
+}
+
 const ROUTERS: Record<string, (name: string, input: Record<string, unknown>) => Promise<ToolResult>> = {}
 
 for (const def of osToolDefinitions)          ROUTERS[def.name] = executeOsTool
@@ -441,76 +449,22 @@ for (const def of codingToolDefinitions)          ROUTERS[def.name] = executeCod
 for (const def of teachToolDefinitions)           ROUTERS[def.name] = executeTeachTool
 for (const def of cardFlowToolDefinitions)        ROUTERS[def.name] = executeCardFlowTool
 
-export function getToolRisk(name: string): RiskLevel { return TOOL_RISK[name] ?? "medium" }
+const toolRunner = new ToolRunner({
+  registry: toolRegistry,
+  routers: ROUTERS,
+  isDynamicTool,
+  executeDynamic,
+})
+
+export function getToolRisk(name: string): RiskLevel { return toolRunner.getRisk(name) }
 export async function executeTool(name: string, input: Record<string, unknown>): Promise<ToolResult> {
-  const startedAt = Date.now()
-  const risk = getToolRisk(name)
-  const router = ROUTERS[name]
-  if (router) {
-    const result = await router(name, input)
-    return wrapToolResult({ toolName: name, toolInput: input, risk, result, startedAt })
-  }
-  // Fall through to dynamic tools (registered at runtime)
-  if (isDynamicTool(name)) {
-    const result = await executeDynamic(name, input)
-    return wrapToolResult({ toolName: name, toolInput: input, risk, result, startedAt })
-  }
-  return wrapToolResult({
-    toolName: name,
-    toolInput: input,
-    risk,
-    result: { success: false, error: "Unknown tool: " + name },
-    startedAt,
-  })
+  return toolRunner.execute(name, input)
+}
+export async function requireToolApprovals(calls: ToolCallRequest[]) {
+  return toolRunner.requireApprovals(calls)
 }
 
 for (const def of allToolDefinitions) {
   const risk = getToolRisk(def.name)
   upsertActionContract(getActionContract(def.name, risk))
-}
-
-function inferPreconditions(name: string): string[] {
-  if (name.includes("email")) return ["Email credentials are configured.", "User intent is clear."]
-  if (name.includes("calendar")) return ["Calendar credentials are configured.", "Date/time details are unambiguous."]
-  if (name.includes("browser")) return ["Network is available for web actions."]
-  if (name.includes("resolve") || name.includes("premiere") || name.includes("photoshop")) return ["Target creative app is open with the intended project active."]
-  if (["write_file", "edit_file", "patch", "apply_diff"].includes(name)) return ["Target path is known.", "Current file contents have been inspected."]
-  if (name === "stage_artifact") return ["Artifact content is ready for user review."]
-  return []
-}
-
-function inferSideEffects(name: string): string[] {
-  if (["read_file", "list_dir", "code_search", "memory_query", "skill_view", "skill_search"].includes(name)) return []
-  if (name.includes("send") || name === "email_send") return ["External communication may be sent."]
-  if (name.includes("delete") || name === "memory_delete") return ["Data may be deleted."]
-  if (["write_file", "edit_file", "patch", "apply_diff", "create_document"].includes(name)) return ["Local files may change."]
-  if (name === "stage_artifact") return ["A local review artifact may be created under ~/.marrow/staged."]
-  if (["mouse_click", "keyboard_type", "computer_use", "browser_use"].includes(name)) return ["UI state may change."]
-  if (name.includes("calendar_create")) return ["Calendar may be modified."]
-  return ["Local or app state may change."]
-}
-
-function inferRequiresNetwork(name: string): boolean {
-  return /\b(browser|web_search|email|calendar|send_message|mcp|image_generate)\b/.test(name)
-}
-
-function inferExternalParty(name: string): boolean {
-  return /\b(email_send|send_message|calendar_create_event|browser_use|browser_navigate)\b/.test(name)
-}
-
-function inferUndoStrategy(name: string, risk: RiskLevel): string {
-  if (name === "stage_artifact") return "Dismiss or delete the staged artifact."
-  if (["write_file", "edit_file", "delete_file", "patch"].includes(name)) return "Use audit undo payload when available."
-  if (risk === "high") return "Stage first; require explicit approval; document manual rollback."
-  return "Verify state and reverse with the corresponding tool when possible."
-}
-
-function inferVerificationStrategy(name: string): string {
-  if (["run_tests", "get_diagnostics"].includes(name)) return "Check command result and diagnostics output."
-  if (["write_file", "edit_file", "patch", "apply_diff"].includes(name)) return "Read the changed file and run relevant diagnostics/tests."
-  if (name.includes("email")) return "Confirm draft/send result and recipients."
-  if (name.includes("calendar")) return "Read calendar event back after creation."
-  if (name.includes("resolve") || name.includes("premiere")) return "Capture before/after project or timeline evidence."
-  if (name === "stage_artifact") return "Read staged artifact path and confirm it contains reviewable content."
-  return "Inspect returned ToolResult success/data/error."
 }

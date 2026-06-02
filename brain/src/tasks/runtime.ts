@@ -9,6 +9,7 @@ export interface TaskRuntimeDraft {
   successChecks: string[]
   rollbackPlan: string
   reasoning: ReturnType<typeof buildReasoningFrame>
+  directive: string
 }
 
 export interface TaskRuntimeCompletion {
@@ -42,6 +43,15 @@ export function buildTaskRuntimeDraft(input: {
     successChecks,
     rollbackPlan,
     reasoning,
+    directive: buildTaskRuntimeDirective({
+      successCondition: input.intentFrame.successCondition,
+      successChecks,
+      rollbackPlan,
+      recoveryGuidance,
+      useExecutor: input.useExecutor,
+      domain: input.intentFrame.domain,
+      risk: input.intent.risk,
+    }),
     record: {
       sessionId: input.sessionId,
       goal: input.intentFrame.successCondition,
@@ -67,6 +77,34 @@ export function buildTaskRuntimeDraft(input: {
       outcome: "running",
     },
   }
+}
+
+export function buildTaskRuntimeDirective(input: {
+  successCondition: string
+  successChecks: string[]
+  rollbackPlan: string
+  recoveryGuidance?: Array<Pick<TaskRecoveryMemoryRecord, "rootCause" | "nextAttemptGuidance" | "confidence">>
+  useExecutor?: boolean
+  domain?: string
+  risk?: string
+}): string {
+  const recovery = (input.recoveryGuidance ?? [])
+    .slice(0, 2)
+    .map((r) => `- Previous blocker: ${r.rootCause}; next attempt: ${r.nextAttemptGuidance}`)
+  return [
+    "[Task runtime contract - follow this before final answer]",
+    `Success condition: ${input.successCondition}`,
+    `Mode: ${input.useExecutor ? "multi-step execution" : "focused turn"}${input.domain ? `; domain=${input.domain}` : ""}${input.risk ? `; risk=${input.risk}` : ""}`,
+    "Required checks:",
+    ...input.successChecks.map((check) => `- ${check}`),
+    `Rollback/safety posture: ${input.rollbackPlan}`,
+    recovery.length ? ["Recovery memory:", ...recovery].join("\n") : "",
+    "Execution rules:",
+    "- Start by inspecting enough context to avoid guessing.",
+    "- Take the smallest reversible action that advances the success condition.",
+    "- Treat tool observations marked NEXT_REQUIRED as mandatory before claiming completion.",
+    "- Final answer must separate: outcome, evidence, remaining blockers, and next action if any.",
+  ].filter(Boolean).join("\n")
 }
 
 export function completeTaskRuntime(input: {
@@ -98,6 +136,7 @@ export function completeTaskRuntime(input: {
         finalText: input.result.finalText.slice(0, 1000),
         steps: input.result.steps,
         toolsUsed: input.result.toolsUsed,
+        toolEvidence: input.result.toolEvidence ?? [],
         elapsedSec: Math.max(0, Math.round((Date.now() - input.startedAt) / 1000)),
         verificationEvidence: inferVerificationEvidence(input.intentFrame, input.result),
         reasoningCritique: critique,
@@ -280,7 +319,8 @@ function summarizeActualOutcome(result: AgentResult, outcome: TaskRunRecord["out
 }
 
 function inferVerificationEvidence(frame: IntentFrame, result: AgentResult): string[] {
-  return inferEvidence(frame, result)
+  const fromTools = (result.toolEvidence ?? []).flatMap((entry) => entry.evidence)
+  return [...new Set([...fromTools, ...inferEvidence(frame, result)])].slice(0, 12)
 }
 
 function scoreUsefulness(result: AgentResult, blockers: string[]): number {

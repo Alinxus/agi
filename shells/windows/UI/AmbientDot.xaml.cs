@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -557,7 +558,76 @@ public sealed partial class AmbientDot : Window
         _ = Task.Run(async () =>
         {
             await foreach (var evt in _client.Events.ReadAllAsync())
+            {
+                if (TryHandleBackgroundEvent(evt)) continue;
                 _ = Dispatcher.BeginInvoke(() => HandleEvent(evt));
+            }
+        });
+    }
+
+    private bool TryHandleBackgroundEvent(BrainEvent evt)
+    {
+        switch (evt)
+        {
+            case BrainEvent.TtsChunk tts:
+                AudioPlayer.PlayWav(tts.Data);
+                return true;
+
+            case BrainEvent.TtsDone done:
+                if (done.Cancelled) AudioPlayer.Stop();
+                return true;
+
+            case BrainEvent.AutomationAction action:
+                _ = Task.Run(async () =>
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(action.PayloadJson);
+                    await new AutomationExecutor().ExecuteAsync(doc.RootElement);
+                });
+                return true;
+
+            case BrainEvent.ScreenshotRequest req:
+                HandleScreenshotRequest(req);
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private void HandleScreenshotRequest(BrainEvent.ScreenshotRequest req)
+    {
+        _ = Task.Run(async () =>
+        {
+            var sw = Stopwatch.StartNew();
+            using var capture = new ScreenCapture();
+            var (b64, w, h) = await capture.CaptureAsync(req.WithGrid, req.GridColumns, req.GridRows, req.Quality, req.MaxDimension);
+            var ocrSource = b64;
+            string ocrText = "";
+            if (req.IncludeOcr && req.WithGrid)
+            {
+                var (rawB64, _, _) = await capture.CaptureAsync(false, req.GridColumns, req.GridRows, req.Quality, req.MaxDimension);
+                ocrSource = rawB64;
+            }
+            if (req.IncludeOcr)
+            {
+                var png = Convert.FromBase64String(ocrSource);
+                ocrText = await OcrHelper.ExtractTextAsync(png);
+            }
+            PerfLog.Write("windows.screenshot", new
+            {
+                req.RequestId,
+                req.Quality,
+                req.WithGrid,
+                req.IncludeOcr,
+                width = w,
+                height = h,
+                base64Chars = b64.Length,
+                ocrChars = ocrText.Length,
+                durationMs = sw.ElapsedMilliseconds
+            });
+            await _client.SendAsync("screenshot_response",
+                new { requestId = req.RequestId, data = b64, width = w, height = h, ocrText, gridAnnotated = req.WithGrid });
+            MemoryGuard.NoteLargeTransfer(b64.Length + ocrSource.Length + ocrText.Length);
         });
     }
 
@@ -652,6 +722,10 @@ public sealed partial class AmbientDot : Window
                 AudioPlayer.PlayWav(tts.Data);
                 break;
 
+            case BrainEvent.TtsDone done:
+                if (done.Cancelled) AudioPlayer.Stop();
+                break;
+
             case BrainEvent.AutomationAction action:
                 _ = Task.Run(async () =>
                 {
@@ -661,21 +735,7 @@ public sealed partial class AmbientDot : Window
                 break;
 
             case BrainEvent.ScreenshotRequest req:
-                _ = Task.Run(async () =>
-                {
-                    using var capture = new ScreenCapture();
-                    var (b64, w, h) = await capture.CaptureAsync(req.WithGrid, req.GridColumns, req.GridRows);
-                    var ocrSource = b64;
-                    if (req.WithGrid)
-                    {
-                        var (rawB64, _, _) = await capture.CaptureAsync();
-                        ocrSource = rawB64;
-                    }
-                    var png = Convert.FromBase64String(ocrSource);
-                    var ocrText = await OcrHelper.ExtractTextAsync(png);
-                    await _client.SendAsync("screenshot_response",
-                        new { requestId = req.RequestId, data = b64, width = w, height = h, ocrText, gridAnnotated = req.WithGrid });
-                });
+                HandleScreenshotRequest(req);
                 break;
 
             case BrainEvent.StatusUpdate status:
@@ -731,9 +791,9 @@ public sealed partial class AmbientDot : Window
 
             case BrainEvent.ApprovalRequest approval:
                 _inQuestion = true;
-                QuestionLabel.Text = $"Dangerous command: {approval.Reason}\n\n{approval.Cmd}";
+                QuestionLabel.Text = FormatApprovalReview(approval);
                 ChoicesPanel.Children.Clear();
-                ChoicesPanel.Children.Add(MakeChoiceButton("Allow", false, () =>
+                ChoicesPanel.Children.Add(MakeChoiceButton(string.IsNullOrWhiteSpace(approval.ApproveLabel) ? "Approve" : approval.ApproveLabel, false, () =>
                 {
                     _ = _client.SendApprovalResponseAsync(true);
                     DismissQuestion();
@@ -1339,6 +1399,45 @@ public sealed partial class AmbientDot : Window
         ChoicesPanel.Children.Clear();
     }
 
+    private static string FormatApprovalReview(BrainEvent.ApprovalRequest approval)
+    {
+        var lines = new List<string>
+        {
+            string.IsNullOrWhiteSpace(approval.Title) ? "Review action" : approval.Title,
+            $"Risk: {approval.Risk}",
+            "",
+            string.IsNullOrWhiteSpace(approval.Summary) ? approval.Cmd : approval.Summary,
+        };
+        if (!string.IsNullOrWhiteSpace(approval.Reason))
+        {
+            lines.Add("");
+            lines.Add($"Why approval is needed: {approval.Reason}");
+        }
+        if (approval.DataInvolved.Length > 0)
+        {
+            lines.Add("");
+            lines.Add("Data involved:");
+            lines.AddRange(approval.DataInvolved.Select(item => $"• {item}"));
+        }
+        if (approval.SideEffects.Length > 0)
+        {
+            lines.Add("");
+            lines.Add("What may happen:");
+            lines.AddRange(approval.SideEffects.Select(item => $"• {item}"));
+        }
+        if (!string.IsNullOrWhiteSpace(approval.Rollback))
+        {
+            lines.Add("");
+            lines.Add($"Rollback: {approval.Rollback}");
+        }
+        if (!string.IsNullOrWhiteSpace(approval.Verification))
+        {
+            lines.Add("");
+            lines.Add($"Verification: {approval.Verification}");
+        }
+        return string.Join("\n", lines);
+    }
+
     private System.Windows.Controls.Button MakeChoiceButton(string label, bool danger, Action onClick)
     {
         var accent = Color.FromRgb(0x2F, 0x6B, 0xFF);
@@ -1544,6 +1643,7 @@ public sealed partial class AmbientDot : Window
         _thinkingTimer?.Stop();
         _responseFlushTimer.Stop();
         _cursorFollowTimer?.Stop();
+        _banner.Dismiss();
         _cursorResponseOverlay.Dispose();
         AudioCapture.ListeningStateChanged -= OnListeningStateChanged;
         var hwnd = new WindowInteropHelper(this).Handle;

@@ -18,6 +18,7 @@ public partial class App : System.Windows.Application
     private AudioCapture? _audio;
     private PushToTalkHotkey? _pushToTalk;
     private WinForms.NotifyIcon? _tray;
+    private System.Threading.Timer? _perfTimer;
 
     private static readonly string LogPath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -40,6 +41,11 @@ public partial class App : System.Windows.Application
         ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
 
         Log("Starting...");
+        if (PerfLog.Enabled)
+        {
+            _perfTimer = new System.Threading.Timer(_ => PerfLog.WriteProcessTree(), null,
+                TimeSpan.Zero, TimeSpan.FromSeconds(30));
+        }
 
         try
         {
@@ -150,6 +156,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         _tray?.Dispose();
+        _perfTimer?.Dispose();
         _pushToTalk?.Dispose();
         _audio?.Dispose();
         _accessibility?.Stop();

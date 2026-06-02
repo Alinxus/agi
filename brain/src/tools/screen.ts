@@ -5,12 +5,16 @@
 import { getProvider } from "../providers/index.js"
 import { config } from "../config.js"
 import { executeAutomationTool } from "./automation.js"
+import { approxBytes, lowPowerMode, perfLog } from "../perf.js"
 import type { ToolDefinition, ToolResult, MessageContentPart } from "../../../protocol/types.js"
 
 interface ScreenshotOptions {
   withGrid?: boolean
   columns?: number
   rows?: number
+  quality?: "low" | "high"
+  includeOcr?: boolean
+  maxDimension?: number
 }
 
 interface ScreenshotData {
@@ -19,6 +23,16 @@ interface ScreenshotData {
   height: number
   ocrText?: string
   gridAnnotated?: boolean
+}
+
+interface ScreenChangeCheck {
+  changed: boolean
+  status: "changed" | "unchanged" | "unavailable"
+  beforeHash?: string
+  afterHash?: string
+  beforeOcr?: string
+  afterOcr?: string
+  next: string
 }
 
 let screenshotRequester: ((options?: ScreenshotOptions) => Promise<ScreenshotData>) | null = null
@@ -264,17 +278,114 @@ export async function captureRawScreen(): Promise<{ data: string; width: number;
     if (!screenshotRequester) return null
     const now = Date.now()
     if (_screenCache && now - _screenCache.ts < CACHE_TTL) return _screenCache
-    const shot = await screenshotRequester({ withGrid: false })
+    const started = Date.now()
+    const shot = await screenshotRequester({
+      withGrid: false,
+      quality: "low",
+      maxDimension: config.screenshotMaxDimension,
+      includeOcr: !lowPowerMode,
+    })
     if (!shot.data) return null
     _screenCache = { ...shot, ts: now }
+    perfLog("screen.cache.refresh", {
+      durationMs: Date.now() - started,
+      width: shot.width,
+      height: shot.height,
+      bytes: approxBytes(shot.data),
+      ocrChars: shot.ocrText?.length ?? 0,
+    })
     return _screenCache
   } catch {
     return _screenCache ?? null  // serve stale cache on error rather than null
   }
 }
 
+export function clearScreenCache(): void {
+  _screenCache = null
+}
+
+export function getScreenCacheStats(): { present: boolean; bytes: number; ageMs: number; width?: number; height?: number } {
+  if (!_screenCache) return { present: false, bytes: 0, ageMs: 0 }
+  return {
+    present: true,
+    bytes: approxBytes(_screenCache.data),
+    ageMs: Date.now() - _screenCache.ts,
+    width: _screenCache.width,
+    height: _screenCache.height,
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function captureActionBaseline(): Promise<ScreenshotData | null> {
+  try {
+    return await captureScreen({
+      quality: "low",
+      includeOcr: !lowPowerMode,
+      maxDimension: config.screenshotMaxDimension,
+    })
+  } catch {
+    return null
+  }
+}
+
+async function checkScreenChanged(before: ScreenshotData | null, waitMs = 350): Promise<ScreenChangeCheck> {
+  if (!before) {
+    return {
+      changed: false,
+      status: "unavailable",
+      next: "Could not capture a before screenshot; inspect the screen before deciding the next action.",
+    }
+  }
+  await sleep(waitMs)
+  try {
+    const after = await captureScreen({
+      quality: "low",
+      includeOcr: !lowPowerMode,
+      maxDimension: config.screenshotMaxDimension,
+    })
+    const beforeHash = stableHash(before.data)
+    const afterHash = stableHash(after.data)
+    const changed = beforeHash !== afterHash || normalizeOcr(before.ocrText) !== normalizeOcr(after.ocrText)
+    return {
+      changed,
+      status: changed ? "changed" : "unchanged",
+      beforeHash,
+      afterHash,
+      beforeOcr: snippet(before.ocrText),
+      afterOcr: snippet(after.ocrText),
+      next: changed
+        ? "Screen changed after the action; inspect/verify the new state before the next risky step."
+        : "No visible change detected; if the click/type was meant to change state, inspect the screen and retry with a selector, grid cell, or different route.",
+    }
+  } catch {
+    return {
+      changed: false,
+      status: "unavailable",
+      beforeHash: stableHash(before.data),
+      next: "Could not capture an after screenshot; inspect the screen before retrying.",
+    }
+  }
+}
+
+function stableHash(text: string): string {
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0).toString(36)
+}
+
+function normalizeOcr(text?: string): string {
+  return String(text ?? "").replace(/\s+/g, " ").trim()
+}
+
+function snippet(text?: string): string {
+  const normalized = normalizeOcr(text)
+  return normalized.length > 300 ? `${normalized.slice(0, 300)}...` : normalized
 }
 
 interface LocatedElement {
@@ -572,7 +683,7 @@ async function runNativeComputerUse(goal: string): Promise<ToolResult> {
       }
     } else {
       // Continuation â€” send screenshot as output for the last computer_call
-      const screenshot = await captureScreen()
+      const screenshot = await captureScreen({ quality: "high", includeOcr: false })
       body = {
         model: "computer-use-preview",
         tools: [{ type: "computer" }],
@@ -713,7 +824,7 @@ async function runGridComputerUse(goal: string): Promise<ToolResult> {
   const MAX_ITER = 12
 
   for (let iteration = 1; iteration <= MAX_ITER; iteration++) {
-    const screenshot = await captureScreen({ withGrid: true, columns: DEFAULT_GRID_COLUMNS, rows: DEFAULT_GRID_ROWS })
+    const screenshot = await captureScreen({ withGrid: true, columns: DEFAULT_GRID_COLUMNS, rows: DEFAULT_GRID_ROWS, quality: "high", includeOcr: false })
     const imageContent: MessageContentPart = {
       type: "image",
       data: screenshot.data,
@@ -827,7 +938,10 @@ export async function executeScreenTool(
       return runNativeComputerUse(input["goal"] as string)
     }
 
-    const screenshot = await captureScreen()
+    const visualOnly = name === "screenshot"
+    const screenshot = await captureScreen(visualOnly
+      ? { quality: "low", includeOcr: !lowPowerMode, maxDimension: config.screenshotMaxDimension }
+      : { quality: "high", includeOcr: false })
     const provider = getProvider(config.defaultModel)
     const imageContent: MessageContentPart = {
       type: "image",
@@ -840,7 +954,7 @@ export async function executeScreenTool(
       const ocrSection = screenshot.ocrText?.trim()
         ? `\n\nOCR text extracted from screen:\n${screenshot.ocrText.slice(0, 2000)}`
         : ""
-      const prompt = `You are analyzing a screenshot (${screenshot.width}Ã—${screenshot.height}px physical pixels).${ocrSection}
+      const prompt = `You are analyzing a screenshot (${screenshot.width}Ã—${screenshot.height}px image pixels).${ocrSection}
 
 ${hiddenGridPrompt(screenshot.width, screenshot.height)}
 
@@ -875,7 +989,7 @@ Respond with:
     if (name === "inspect_grid_cell") {
       const spec = gridSpecFor(screenshot.width, screenshot.height, input)
       const region = resolveGridRegion(input["cell"], input["endCell"], screenshot.width, screenshot.height, input)
-      const visionShot = await captureScreen({ withGrid: true, columns: spec.columns, rows: spec.rows })
+      const visionShot = await captureScreen({ withGrid: true, columns: spec.columns, rows: spec.rows, quality: "high", includeOcr: false })
       const visionImage: MessageContentPart = {
         type: "image",
         data: visionShot.data,
@@ -906,7 +1020,7 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       const spec = gridSpecFor(screenshot.width, screenshot.height, input)
       const columns = spec.columns
       const rows = spec.rows
-      const visionShot = await captureScreen({ withGrid: true, columns, rows })
+      const visionShot = await captureScreen({ withGrid: true, columns, rows, quality: "high", includeOcr: false })
       const visionImage: MessageContentPart = {
         type: "image",
         data: visionShot.data,
@@ -919,7 +1033,7 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       const spec = gridSpecFor(screenshot.width, screenshot.height, input)
       const columns = spec.columns
       const rows = spec.rows
-      const visionShot = await captureScreen({ withGrid: true, columns, rows })
+      const visionShot = await captureScreen({ withGrid: true, columns, rows, quality: "high", includeOcr: false })
       const visionImage: MessageContentPart = {
         type: "image",
         data: visionShot.data,
@@ -942,6 +1056,7 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
 
     if (name === "click_grid_cell") {
       const point = resolveGridPoint(input["cell"], screenshot.width, screenshot.height, input)
+      const before = await captureActionBaseline()
       const clicked = await executeAutomationTool("mouse_click", {
         x: point.x,
         y: point.y,
@@ -950,7 +1065,8 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       })
       if (!clicked.success) return clicked
       _screenCache = null
-      return { success: true, data: { clicked: point, grid: { columns: point.columns, rows: point.rows, width: screenshot.width, height: screenshot.height } } }
+      const verification = await checkScreenChanged(before)
+      return { success: true, data: { clicked: point, grid: { columns: point.columns, rows: point.rows, width: screenshot.width, height: screenshot.height }, verification } }
     }
 
     if (name === "move_grid_cell") {
@@ -962,6 +1078,7 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
 
     if (name === "scroll_grid_cell") {
       const point = resolveGridPoint(input["cell"], screenshot.width, screenshot.height, input)
+      const before = await captureActionBaseline()
       const scrolled = await executeAutomationTool("scroll", {
         x: point.x,
         y: point.y,
@@ -970,22 +1087,25 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       })
       if (!scrolled.success) return scrolled
       _screenCache = null
-      return { success: true, data: { scrolledAt: point, direction: input["direction"], amount: (input["amount"] as number | undefined) ?? 300 } }
+      const verification = await checkScreenChanged(before)
+      return { success: true, data: { scrolledAt: point, direction: input["direction"], amount: (input["amount"] as number | undefined) ?? 300, verification } }
     }
 
     if (name === "type_into_grid_cell") {
       const point = resolveGridPoint(input["cell"], screenshot.width, screenshot.height, input)
+      const before = await captureActionBaseline()
       const clicked = await executeAutomationTool("mouse_click", { x: point.x, y: point.y, button: "left" })
       if (!clicked.success) return clicked
       await sleep(150)
       const typed = await executeAutomationTool("keyboard_type", { text: input["text"] as string })
       if (!typed.success) return typed
       _screenCache = null
-      return { success: true, data: { typedInto: point, textLength: String(input["text"] ?? "").length } }
+      const verification = await checkScreenChanged(before)
+      return { success: true, data: { typedInto: point, textLength: String(input["text"] ?? "").length, verification } }
     }
 
     if (name === "click_element") {
-      const visionShot = await captureScreen({ withGrid: true, columns: DEFAULT_GRID_COLUMNS, rows: DEFAULT_GRID_ROWS })
+      const visionShot = await captureScreen({ withGrid: true, columns: DEFAULT_GRID_COLUMNS, rows: DEFAULT_GRID_ROWS, quality: "high", includeOcr: false })
       const visionImage: MessageContentPart = {
         type: "image",
         data: visionShot.data,
@@ -993,6 +1113,7 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       }
       const located = await locateElement(input["description"] as string, visionShot, visionImage)
       if (!located.success || !located.data) return located
+      const before = await captureActionBaseline()
       const clicked = await executeAutomationTool("mouse_click", {
         x: located.data.x,
         y: located.data.y,
@@ -1001,11 +1122,12 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       })
       if (!clicked.success) return clicked
       _screenCache = null
-      return { success: true, data: { clicked: located.data } }
+      const verification = await checkScreenChanged(before)
+      return { success: true, data: { clicked: located.data, verification } }
     }
 
     if (name === "type_into_element") {
-      const visionShot = await captureScreen({ withGrid: true, columns: DEFAULT_GRID_COLUMNS, rows: DEFAULT_GRID_ROWS })
+      const visionShot = await captureScreen({ withGrid: true, columns: DEFAULT_GRID_COLUMNS, rows: DEFAULT_GRID_ROWS, quality: "high", includeOcr: false })
       const visionImage: MessageContentPart = {
         type: "image",
         data: visionShot.data,
@@ -1013,6 +1135,7 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       }
       const located = await locateElement(input["description"] as string, visionShot, visionImage)
       if (!located.success || !located.data) return located
+      const before = await captureActionBaseline()
       const clicked = await executeAutomationTool("mouse_click", {
         x: located.data.x,
         y: located.data.y,
@@ -1023,7 +1146,8 @@ Look at the full screenshot, but answer ONLY about that bounded region. If text/
       const typed = await executeAutomationTool("keyboard_type", { text: input["text"] as string })
       if (!typed.success) return typed
       _screenCache = null
-      return { success: true, data: { typedInto: located.data, textLength: String(input["text"] ?? "").length } }
+      const verification = await checkScreenChanged(before)
+      return { success: true, data: { typedInto: located.data, textLength: String(input["text"] ?? "").length, verification } }
     }
 
     return { success: false, error: `Unknown screen tool: ${name}` }

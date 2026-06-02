@@ -187,23 +187,27 @@
                                            FontSize="12.5"
                                            TextWrapping="Wrap"/>
                                 <WrapPanel Margin="0,12,0,0">
-                                    <Border Background="#ECFDF3"
+                                    <Border x:Name="ModeBadge"
+                                            Background="#ECFDF3"
                                             BorderBrush="#B7E4C7"
                                             BorderThickness="1"
                                             CornerRadius="7"
                                             Padding="9,4"
                                             Margin="0,0,8,0">
-                                        <TextBlock Text="Local/free mode"
+                                        <TextBlock x:Name="ModeBadgeText"
+                                                   Text="Local/free mode"
                                                    Foreground="{StaticResource StateSuccess}"
                                                    FontSize="11.5"
                                                    FontWeight="SemiBold"/>
                                     </Border>
-                                    <Border Background="#FFF4EA"
+                                    <Border x:Name="AccountBadge"
+                                            Background="#FFF4EA"
                                             BorderBrush="#FED7AA"
                                             BorderThickness="1"
                                             CornerRadius="7"
                                             Padding="9,4">
-                                        <TextBlock Text="No account required"
+                                        <TextBlock x:Name="AccountBadgeText"
+                                                   Text="No account required"
                                                    Foreground="{StaticResource TextSecondary}"
                                                    FontSize="11.5"/>
                                     </Border>

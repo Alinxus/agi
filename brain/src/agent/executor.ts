@@ -9,8 +9,9 @@
 //   VERIFY  → confirm the task actually succeeded end-to-end
 
 import { getProvider } from "../providers/index.js"
-import { executeTool, getToolRisk, getActionStateContext, selectToolDefinitionsForTask } from "../tools/index.js"
-import { captureRawScreen } from "../tools/screen.js"
+import { executeTool, getActionStateContext, requireToolApprovals, selectToolDefinitionsForTask } from "../tools/index.js"
+import { formatToolObservation, summarizeToolEvidence, type ToolEvidence } from "../tools/evidence.js"
+import { captureRawScreen, clearScreenCache } from "../tools/screen.js"
 import { formatContextForPrompt, getActiveApp } from "../context/buffer.js"
 import { getMomentStateContext } from "../context/moment_state.js"
 import { getSceneModelContext } from "../context/scene_model.js"
@@ -18,17 +19,17 @@ import { getWorkingContextPrompt } from "../context/working_context.js"
 import { getFactsContext } from "../memory/facts.js"
 import { getPreferenceContext } from "../memory/preferences.js"
 import { getProfileContext } from "../memory/profiles.js"
+import { getPersonalMemoryContext } from "../memory/cognition.js"
 import { getReasoningPromptContext } from "../reasoning/kernel.js"
 import { getWorldContext } from "../tools/index.js"
 import { checkTool } from "../trust/critic.js"
-import { requiresConfirmation as policyRequiresConfirmation } from "../trust/autonomy.js"
-import { requestApproval } from "../tools/approval.js"
 import { buildSystemPrompt } from "./prompts.js"
 import { setSkillContext } from "./skills.js"
 import { needsCompression, compressHistory } from "./compressor.js"
 import { config } from "../config.js"
+import { approxBytes, perfLog, promptBytes, stripImageParts } from "../perf.js"
 import type { Message, ChatOptions } from "../../../protocol/types.js"
-import type { AgentResult, AgentLoopOptions } from "./loop.js"
+import { shouldUseScreenContext, type AgentResult, type AgentLoopOptions } from "./loop.js"
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -116,7 +117,7 @@ Learning:
 // ── Types ────────────────────────────────────────────────────────────────────
 
 interface ToolCall { id: string; name: string; input: Record<string, unknown> }
-interface ToolResult { id: string; name: string; result: unknown; error?: string; blocked: boolean; durationMs: number }
+interface ToolResult { id: string; name: string; input?: Record<string, unknown>; result: unknown; error?: string; blocked: boolean; durationMs: number }
 
 // ── Executor ──────────────────────────────────────────────────────────────────
 
@@ -126,6 +127,7 @@ export class TaskExecutor {
   private lastActiveApp = ""
   private _steerQueue: string[] = []
   private toolsUsed: string[] = []
+  private toolEvidence: ToolEvidence[] = []
 
   constructor(opts: AgentLoopOptions) {
     this.opts = opts
@@ -141,6 +143,7 @@ export class TaskExecutor {
     const { sessionId, abortSignal } = this.opts
     let messages: Message[] = [...this.opts.history]
     this.toolsUsed = []
+    this.toolEvidence = []
 
     setSkillContext({ message: userMessage, app: getActiveApp() })
 
@@ -156,10 +159,11 @@ export class TaskExecutor {
     let finalText = ""
     let accumulatedText = ""
     const toolDefinitions = await selectToolDefinitionsForTask(userMessage, model)
+    perfLog("agent.tools.selected", { sessionId, mode: "executor", count: toolDefinitions.length, historyMessages: messages.length })
 
     while (steps < MAX_STEPS) {
       if (abortSignal?.aborted) {
-        return { finalText: accumulatedText || "Stopped.", steps, history: messages, toolsUsed: this.toolsUsed, aborted: true }
+        return { finalText: accumulatedText || "Stopped.", steps, history: messages, toolsUsed: this.toolsUsed, toolEvidence: this.toolEvidence, aborted: true }
       }
 
       // Drain steer queue — user redirects injected mid-task
@@ -183,6 +187,15 @@ export class TaskExecutor {
 
       const provider = getProvider(model)
       const systemPrompt = this.buildSystemPrompt(model)
+      const providerStarted = Date.now()
+      perfLog("agent.provider.start", {
+        sessionId,
+        mode: "executor",
+        step: steps,
+        model,
+        tools: toolDefinitions.length,
+        promptBytes: promptBytes(systemPrompt, messages),
+      })
       let iterationText = ""
       let stopReason = "end_turn"
       const toolCalls: ToolCall[] = []
@@ -201,6 +214,17 @@ export class TaskExecutor {
           stopReason = chunk.stopReason
         }
       }
+      perfLog("agent.provider.done", {
+        sessionId,
+        mode: "executor",
+        step: steps,
+        durationMs: Date.now() - providerStarted,
+        textChars: iterationText.length,
+        toolCalls: toolCalls.length,
+        stopReason,
+      })
+      messages = stripImageParts(messages)
+      clearScreenCache()
 
       if (abortSignal?.aborted) break
 
@@ -236,7 +260,7 @@ export class TaskExecutor {
         break
       }
 
-      const confirmation = await this.requirePolicyConfirmation(uniqueCalls)
+      const confirmation = await requireToolApprovals(uniqueCalls)
       if (!confirmation.allowed) {
         this.opts.onBlocked?.(confirmation.toolName, confirmation.reason)
         this.opts.onChunk?.(confirmation.message)
@@ -255,38 +279,58 @@ export class TaskExecutor {
       messages.push({ role: "user", content: this.formatResults(results) })
 
       // Refresh screen if app changed
-      await this.maybeRefreshScreen(messages)
+      if (this.opts.contextMode !== "direct") {
+        await this.maybeRefreshScreen(messages)
+      }
     }
 
     if (steps >= MAX_STEPS && !finalText) {
       const msg = `Reached the ${MAX_STEPS}-step limit.\n${accumulatedText}`
-      return { finalText: msg, steps, history: messages, toolsUsed: this.toolsUsed, hitLimit: true }
+      return { finalText: msg, steps, history: messages, toolsUsed: this.toolsUsed, toolEvidence: this.toolEvidence, hitLimit: true }
     }
 
-    return { finalText: finalText || accumulatedText, steps, history: messages, toolsUsed: this.toolsUsed }
+    return { finalText: finalText || accumulatedText, steps, history: messages, toolsUsed: this.toolsUsed, toolEvidence: this.toolEvidence }
   }
 
   // ── Context ────────────────────────────────────────────────────────────────
 
   private async buildTaskContext(task: string): Promise<string | import("../../../protocol/types.js").MessageContentPart[]> {
+    const contextMode = this.opts.contextMode ?? "screen"
+    const needsScreen = contextMode !== "direct" || shouldUseScreenContext(task)
     const parts = [
       getFactsContext(),
       getPreferenceContext(),
       getProfileContext(),
+      getPersonalMemoryContext({ query: task, sessionId: this.opts.sessionId }),
       getReasoningPromptContext(task),
       getActionStateContext(),
       getWorkingContextPrompt(),
       getMomentStateContext(),
       getSceneModelContext(),
-      formatContextForPrompt(),
+      formatContextForPrompt({ detail: needsScreen ? "full" : "light" }),
       (() => { const w = getWorldContext(); return w ? `[World model]\n${w}` : "" })(),
     ].filter(Boolean)
 
-    const fullText = parts.length > 0 ? `${parts.join("\n\n")}\n\n${task}` : task
+    const context = parts.join("\n\n")
+    const skillContext = this.opts.skillContext
+      ? `\n\n[Loaded Marrow skill - active operating procedure]\n${this.opts.skillContext}`
+      : ""
+    const fullText = context
+      ? `[User task - highest priority]\n${task}${skillContext}\n\n[Supporting state - use only if relevant]\n${context}`
+      : `${task}${skillContext}`
+    if (!needsScreen) return fullText
+
     const screen = await captureRawScreen()
     this.lastActiveApp = getActiveApp()
 
     if (!screen) return fullText
+    perfLog("agent.initial_screen", {
+      mode: "executor",
+      width: screen.width,
+      height: screen.height,
+      bytes: approxBytes(screen.data),
+      ocrChars: screen.ocrText?.length ?? 0,
+    })
     return [
       { type: "image" as const, data: screen.data, mediaType: "image/png" as const },
       { type: "text" as const, text: fullText },
@@ -325,8 +369,9 @@ export class TaskExecutor {
     try {
       const result = await executeTool(tc.name, rawInput)
       const durationMs = Date.now() - start
+      this.toolEvidence.push(summarizeToolEvidence(tc.name, tc.input, result))
       this.opts.onToolDone?.(tc.name, result, durationMs, tc.input)
-      return { id: tc.id, name: tc.name, result, blocked: false, durationMs }
+      return { id: tc.id, name: tc.name, input: tc.input, result, blocked: false, durationMs }
     } catch (err) {
       return { id: tc.id, name: tc.name, result: null, blocked: false, durationMs: Date.now() - start, error: String(err) }
     }
@@ -350,12 +395,7 @@ export class TaskExecutor {
   // ── Formatting ─────────────────────────────────────────────────────────────
 
   private formatResults(results: ToolResult[]): string {
-    return results.map((r) => {
-      const header = `[Tool: ${r.name} | ${r.durationMs}ms]`
-      if (r.error) return `${header}\nERROR: ${r.error}`
-      const out = JSON.stringify(r.result, null, 2)
-      return `${header}\n${out.length > TOOL_RESULT_MAX ? out.slice(0, TOOL_RESULT_MAX) + `\n...[+${out.length - TOOL_RESULT_MAX} chars]` : out}`
-    }).join("\n\n---\n\n")
+    return results.map((r) => formatToolObservation(r, TOOL_RESULT_MAX)).join("\n\n---\n\n")
   }
 
   private dedup(calls: ToolCall[]): ToolCall[] {
@@ -367,30 +407,6 @@ export class TaskExecutor {
     })
   }
 
-  private async requirePolicyConfirmation(calls: ToolCall[]): Promise<
-    | { allowed: true }
-    | { allowed: false; toolName: string; reason: string; message: string }
-  > {
-    for (const tc of calls) {
-      const risk = getToolRisk(tc.name)
-      if (!policyRequiresConfirmation(tc.name, risk, tc.input)) continue
-
-      const reason = `${tc.name} is ${risk}-risk or has an external/destructive outcome under the current autonomy policy`
-      const approved = await requestApproval(
-        `${tc.name}(${JSON.stringify(tc.input).slice(0, 500)})`,
-        reason,
-      )
-      if (!approved) {
-        return {
-          allowed: false,
-          toolName: tc.name,
-          reason,
-          message: `Need your approval before running ${tc.name}. ${reason}.`,
-        }
-      }
-    }
-    return { allowed: true }
-  }
 }
 
 function stableHash(obj: unknown): string {

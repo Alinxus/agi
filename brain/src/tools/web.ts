@@ -13,6 +13,7 @@ import { fileURLToPath } from "url"
 import { homedir } from "os"
 import type { ToolDefinition, ToolResult } from "../../../protocol/types.js"
 import { getBrowseShContext } from "./browse_sh.js"
+import { executeWebSearchTool } from "./web_search.js"
 import "../config.js"
 
 const SIDECAR_PORT = Number(process.env.BROWSER_USE_SIDECAR_PORT ?? 7701)
@@ -113,6 +114,34 @@ let lastUrl = ""
 let lastText = ""
 let lastTitle = ""
 
+interface BrowserSessionState {
+  currentUrl: string
+  title: string
+  goal: string
+  extractedFacts: string[]
+  formsFilled: string[]
+  pendingAuth: boolean
+  pendingApproval: boolean
+  approvalBoundary: string
+  lastEvidence: string[]
+  siteSkill: string
+  lastUpdated: number
+}
+
+const browserState: BrowserSessionState = {
+  currentUrl: "",
+  title: "",
+  goal: "",
+  extractedFacts: [],
+  formsFilled: [],
+  pendingAuth: false,
+  pendingApproval: false,
+  approvalBoundary: "",
+  lastEvidence: [],
+  siteSkill: "",
+  lastUpdated: 0,
+}
+
 function htmlToText(html: string): string {
   return html
     .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
@@ -182,6 +211,25 @@ export const webToolDefinitions: ToolDefinition[] = [
     parameters: { type: "object", properties: {}, required: [] },
   },
   {
+    name: "browser_state",
+    description:
+      "Return durable state for the current browser task: URL, goal, extracted facts, forms filled, pending auth/input, approval boundary, and last evidence. Use after browser_use/browser_navigate before continuing.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "web_research",
+    description:
+      "Agentic research pipeline for public web questions: search -> open -> extract -> compare -> return cited evidence. Use before acting on internet facts. Login/auth, purchases, sends, and account changes remain gated.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Research question or search query." },
+        max_sources: { type: "number", description: "Number of sources to compare. Default 4." },
+      },
+      required: ["query"],
+    },
+  },
+  {
     name: "browser_navigate",
     description:
       "Fetch a URL and return its text content. Fast, no browser, no JavaScript. Use for documentation, news articles, and public static pages. For login or JS-rendered pages, use browser_use.",
@@ -224,15 +272,25 @@ export async function executeWebTool(name: string, input: Record<string, unknown
 
         // Inject browse.sh skill context if a skill exists for this domain
         let skillContext = ""
+        let skillDomain = ""
         if (url) {
           try {
             const hostname = new URL(url).hostname
+            skillDomain = hostname
             skillContext = await getBrowseShContext(hostname)
             if (skillContext) console.log(`[browser] Injecting browse.sh skill for ${hostname}`)
           } catch { /* invalid URL or network failure — continue without */ }
         }
 
         const guardedTask = buildBrowserTask({ task, url, visible, approvalBoundary, skillContext })
+        updateBrowserState({
+          goal: task,
+          currentUrl: url,
+          approvalBoundary,
+          siteSkill: skillContext ? skillDomain : "",
+          pendingAuth: false,
+          pendingApproval: false,
+        })
 
         const res = await fetch(`${SIDECAR_BASE}/run`, {
           method: "POST",
@@ -276,8 +334,20 @@ export async function executeWebTool(name: string, input: Record<string, unknown
           }
         }
 
-        if (lastError && !finalResult) return { success: false, error: lastError, data: { setup: await browserUseHealth(false) } }
-        return { success: true, data: { result: finalResult || "Task completed.", steps: finalSteps, url, visible } }
+        if (lastError && !finalResult) {
+          updateBrowserState({ lastEvidence: [lastError], pendingAuth: detectsAuthBoundary(lastError), pendingApproval: detectsApprovalBoundary(lastError) })
+          return { success: false, error: lastError, data: { setup: await browserUseHealth(false), browserState: getBrowserState() } }
+        }
+        const resultText = finalResult || "Task completed."
+        updateBrowserState({
+          currentUrl: url || browserState.currentUrl,
+          extractedFacts: mergeBounded(browserState.extractedFacts, extractBrowserFacts(resultText), 24),
+          formsFilled: mergeBounded(browserState.formsFilled, extractFormsFilled(resultText), 12),
+          pendingAuth: detectsAuthBoundary(resultText),
+          pendingApproval: detectsApprovalBoundary(resultText) || Boolean(approvalBoundary && /needs_approval|approval|submit|purchase|send|publish/i.test(resultText)),
+          lastEvidence: extractEvidenceLines(resultText),
+        })
+        return { success: true, data: { result: resultText, steps: finalSteps, url, visible, browserState: getBrowserState() } }
       }
 
       case "browser_use_health": {
@@ -293,7 +363,16 @@ export async function executeWebTool(name: string, input: Record<string, unknown
       case "browser_use_reset": {
         await closeBrowser()
         _sidecarReady = false
+        resetBrowserState()
         return { success: true, data: { reset: true } }
+      }
+
+      case "browser_state": {
+        return { success: true, data: getBrowserState() }
+      }
+
+      case "web_research": {
+        return executeWebResearch(input)
       }
 
       case "browser_navigate": {
@@ -302,6 +381,12 @@ export async function executeWebTool(name: string, input: Record<string, unknown
         lastUrl = finalUrl
         lastTitle = title
         lastText = text
+        updateBrowserState({
+          currentUrl: finalUrl,
+          title,
+          extractedFacts: mergeBounded(browserState.extractedFacts, extractFactsFromText(text), 24),
+          lastEvidence: [`Fetched ${finalUrl}`, title ? `Title: ${title}` : ""].filter(Boolean),
+        })
         return { success: true, data: { title, url: finalUrl, text: text.slice(0, 6000) } }
       }
 
@@ -332,7 +417,8 @@ export async function executeWebTool(name: string, input: Record<string, unknown
         const res = await fetch(`${SIDECAR_BASE}/url`, { signal: AbortSignal.timeout(5_000) })
         const data = (await res.json()) as { success: boolean; url?: string; title?: string; error?: string }
         if (!data.success) return { success: false, error: data.error ?? "Could not get URL" }
-        return { success: true, data: { url: data.url, title: data.title } }
+        updateBrowserState({ currentUrl: data.url ?? "", title: data.title ?? "", lastEvidence: [`Current URL: ${data.url ?? ""}`] })
+        return { success: true, data: { url: data.url, title: data.title, browserState: getBrowserState() } }
       }
 
       default:
@@ -347,9 +433,166 @@ export async function closeBrowser(): Promise<void> {
   lastUrl = ""
   lastText = ""
   lastTitle = ""
+  resetBrowserState()
   try {
     await fetch(`${SIDECAR_BASE}/close`, { method: "POST", signal: AbortSignal.timeout(3000) })
   } catch {}
+}
+
+function getBrowserState(): BrowserSessionState {
+  return {
+    ...browserState,
+    extractedFacts: [...browserState.extractedFacts],
+    formsFilled: [...browserState.formsFilled],
+    lastEvidence: [...browserState.lastEvidence],
+  }
+}
+
+function resetBrowserState(): void {
+  browserState.currentUrl = ""
+  browserState.title = ""
+  browserState.goal = ""
+  browserState.extractedFacts = []
+  browserState.formsFilled = []
+  browserState.pendingAuth = false
+  browserState.pendingApproval = false
+  browserState.approvalBoundary = ""
+  browserState.lastEvidence = []
+  browserState.siteSkill = ""
+  browserState.lastUpdated = Date.now()
+}
+
+function updateBrowserState(patch: Partial<BrowserSessionState>): void {
+  Object.assign(browserState, patch)
+  browserState.lastUpdated = Date.now()
+}
+
+async function executeWebResearch(input: Record<string, unknown>): Promise<ToolResult> {
+  const query = String(input["query"] ?? "").trim()
+  if (!query) return { success: false, error: "web_research requires query" }
+  const maxSources = Math.max(1, Math.min(8, Number(input["max_sources"] ?? 4)))
+  const search = await executeWebSearchTool("web_search", { query, num_results: maxSources })
+  const searchData = search.data && typeof search.data === "object" ? search.data as Record<string, unknown> : {}
+  const results = Array.isArray(searchData["results"]) ? searchData["results"] as Array<Record<string, unknown>> : []
+  if (!results.length) {
+    return {
+      success: true,
+      data: {
+        query,
+        pipeline: ["search"],
+        fallback: searchData["message"] ?? "No search backend returned sources.",
+        evidence: [],
+        browserState: getBrowserState(),
+      },
+    }
+  }
+
+  const sources: Array<Record<string, unknown>> = []
+  for (const result of results.slice(0, maxSources)) {
+    const url = String(result["url"] ?? "")
+    if (!url) continue
+    try {
+      const page = await fetchPage(url)
+      sources.push({
+        title: page.title || String(result["title"] ?? ""),
+        url: page.finalUrl,
+        snippet: String(result["snippet"] ?? "").slice(0, 500),
+        extracted: extractRelevantLines(page.text, query).slice(0, 6),
+      })
+    } catch (err) {
+      sources.push({
+        title: String(result["title"] ?? ""),
+        url,
+        snippet: String(result["snippet"] ?? "").slice(0, 500),
+        error: String(err).slice(0, 240),
+      })
+    }
+  }
+
+  const findings = sources.flatMap((source) => {
+    const extracted = Array.isArray(source["extracted"]) ? source["extracted"] as string[] : []
+    return extracted.slice(0, 2).map((line) => ({
+      claim: line,
+      sourceTitle: source["title"],
+      url: source["url"],
+    }))
+  }).slice(0, 10)
+  const evidence = sources.map((source, index) => `[${index + 1}] ${source["title"] || source["url"]} - ${source["url"]}`)
+  updateBrowserState({
+    goal: query,
+    extractedFacts: mergeBounded(browserState.extractedFacts, findings.map((f) => String(f.claim)), 24),
+    lastEvidence: evidence,
+    pendingAuth: false,
+    pendingApproval: false,
+  })
+  return {
+    success: true,
+    data: {
+      query,
+      pipeline: ["search", "open", "extract", "compare", "cite/evidence"],
+      sourceCount: sources.length,
+      sources,
+      findings,
+      evidence,
+      browserState: getBrowserState(),
+    },
+  }
+}
+
+function extractRelevantLines(text: string, query: string): string[] {
+  const terms = query.toLowerCase().split(/\W+/).filter((term) => term.length > 3).slice(0, 8)
+  const lines = text.split(/\n+/).map((line) => line.trim()).filter((line) => line.length > 40)
+  const scored = lines.map((line) => ({
+    line,
+    score: terms.reduce((acc, term) => acc + (line.toLowerCase().includes(term) ? 1 : 0), 0),
+  }))
+  return scored
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((item) => item.line.slice(0, 500))
+    .slice(0, 10)
+}
+
+function extractFactsFromText(text: string): string[] {
+  return text.split(/\n+/)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 50 && line.length <= 260)
+    .slice(0, 8)
+}
+
+function extractBrowserFacts(text: string): string[] {
+  return text.split(/\n|;|\./)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 20 && !/^need(s)?_(input|approval)$/i.test(line))
+    .slice(0, 10)
+}
+
+function extractFormsFilled(text: string): string[] {
+  const matches = text.match(/(?:filled|entered|typed|selected|set)\s+[^.\n]{3,120}/gi) ?? []
+  return matches.slice(0, 8)
+}
+
+function extractEvidenceLines(text: string): string[] {
+  return text.split(/\n+/)
+    .map((line) => line.trim())
+    .filter((line) => /(?:final url|verified|changed|completed|found|created|updated|needs_input|needs_approval)/i.test(line))
+    .slice(0, 8)
+}
+
+function detectsAuthBoundary(text: string): boolean {
+  return /\b(NEEDS_INPUT|password|2FA|MFA|captcha|OAuth|login|sign in|credential|secret|API key)\b/i.test(text)
+}
+
+function detectsApprovalBoundary(text: string): boolean {
+  return /\b(NEEDS_APPROVAL|purchase|buy|submit|send|publish|deploy|delete|irreversible|approval)\b/i.test(text)
+}
+
+function mergeBounded(existing: string[], next: string[], max: number): string[] {
+  const merged = [...existing]
+  for (const item of next.map((value) => value.trim()).filter(Boolean)) {
+    if (!merged.some((old) => old.toLowerCase() === item.toLowerCase())) merged.push(item)
+  }
+  return merged.slice(-max)
 }
 
 function buildBrowserTask(input: {

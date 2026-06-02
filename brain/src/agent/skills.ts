@@ -12,11 +12,12 @@
 
 import {
   existsSync, readFileSync, writeFileSync,
-  readdirSync, mkdirSync, renameSync,
+  readdirSync, mkdirSync, renameSync, statSync,
 } from "fs"
 import { join } from "path"
 import { fileURLToPath } from "url"
 import { upsertSkillManifest } from "../spine/db.js"
+import { assessProcedure } from "./procedural.js"
 import type { RiskLevel } from "../../../protocol/types.js"
 
 export const SKILLS_DIR = join(fileURLToPath(new URL("../../skills", import.meta.url)))
@@ -34,6 +35,14 @@ export interface SkillMeta {
   useCount: number
 }
 
+export interface SkillActivation {
+  skill: SkillMeta
+  score: number
+  confidence: "medium" | "high"
+  reason: string
+  content: string
+}
+
 // ── Context state (set once per user message) ────────────────────────────────
 
 interface SkillContext {
@@ -43,9 +52,24 @@ interface SkillContext {
 
 let _ctx: SkillContext = {}
 let _mirrored = false
+let _skillCacheSignature = ""
+let _skillCache: SkillMeta[] | null = null
+let _skillsIndexCacheKey = ""
+let _skillsIndexCache = ""
+let _skillsRuntimeCacheKey = ""
+let _skillsRuntimeCache = ""
 
 export function setSkillContext(ctx: SkillContext): void {
   _ctx = ctx
+}
+
+function invalidateSkillCaches(): void {
+  _skillCacheSignature = ""
+  _skillCache = null
+  _skillsIndexCacheKey = ""
+  _skillsIndexCache = ""
+  _skillsRuntimeCacheKey = ""
+  _skillsRuntimeCache = ""
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -135,6 +159,24 @@ function enhancedRelevanceScore(skill: SkillMeta, ctx: SkillContext): number {
   return score
 }
 
+function normalizedPhrase(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim()
+}
+
+function looksWorkflowLike(message: string): boolean {
+  return /\b(review|debug|build|make|create|write|draft|analyze|inspect|automate|setup|set up|deploy|research|plan|design|generate|edit|fix|use|run|follow|workflow|skill|model|repo|codebase|pr|pull request)\b/i.test(message)
+}
+
+function explicitlyRequestsSkill(message: string): boolean {
+  return /\b(use|run|follow|load|apply)\b.{0,50}\b(skill|workflow|playbook|procedure)\b/i.test(message)
+    || /\b(skill|workflow|playbook|procedure)\b.{0,50}\b(for|called|named)\b/i.test(message)
+}
+
+function skillBody(skill: SkillMeta): string {
+  const raw = readFileSync(skill.path, "utf-8")
+  return raw.replace(/^---\n[\s\S]*?\n---\n\n?/, "").trim()
+}
+
 function parseSkillMeta(content: string, filename: string): SkillMeta | null {
   const m = content.match(/^---\n([\s\S]*?)\n---/)
   if (!m) return null
@@ -190,13 +232,22 @@ function relevanceScore(skill: SkillMeta, ctx: SkillContext): number {
 export function listSkills(): SkillMeta[] {
   try {
     ensureDir()
-    return readdirSync(SKILLS_DIR)
-      .filter((f) => f.endsWith(".md"))
+    const files = readdirSync(SKILLS_DIR).filter((f) => f.endsWith(".md")).sort()
+    const signature = files.map((f) => {
+      const st = statSync(join(SKILLS_DIR, f))
+      return `${f}:${st.size}:${st.mtimeMs}`
+    }).join("|")
+    if (_skillCache && signature === _skillCacheSignature) return [..._skillCache]
+
+    const skills = files
       .map((f) => {
         const content = readFileSync(join(SKILLS_DIR, f), "utf-8")
         return parseSkillMeta(content, f)
       })
       .filter((s): s is SkillMeta => s !== null)
+    _skillCacheSignature = signature
+    _skillCache = skills
+    return [...skills]
   } catch {
     return []
   }
@@ -295,6 +346,7 @@ export function editSkill(
     }
 
     writeFileSync(path, file)
+    invalidateSkillCaches()
     return true
   } catch {
     return false
@@ -313,15 +365,17 @@ export function saveSkill(
   const tagStr = tags.length > 0 ? `\ntags: [${tags.map((t) => `"${t}"`).join(", ")}]` : ""
   const frontmatter = `---\nname: "${name}"\ndescription: "${description}"${tagStr}\ncreated: "${today}"\nlast_used: "${today}"\nuse_count: 0\n---\n\n`
   writeFileSync(join(SKILLS_DIR, `${slug}.md`), frontmatter + content)
+  invalidateSkillCaches()
+  const assessment = assessProcedure(content, tags)
   upsertSkillManifest({
     skillName: name,
     triggerExamples: tags.slice(0, 5),
-    requiredTools: inferRequiredTools(content),
-    riskLevel: inferSkillRisk(tags, content),
-    successChecks: inferSuccessChecks(content),
-    failureModes: inferFailureModes(content),
+    requiredTools: assessment.requiredTools,
+    riskLevel: assessment.riskLevel,
+    successChecks: assessment.successChecks.length ? assessment.successChecks : ["Verify the requested artifact or outcome exists."],
+    failureModes: assessment.failureModes.length ? assessment.failureModes : ["Instructions may be incomplete if success checks are not followed."],
     lastSuccess: "",
-    qualityScore: 0.5,
+    qualityScore: assessment.qualityScore,
   })
 }
 
@@ -333,15 +387,16 @@ export function mirrorSkillManifests(force = false): number {
     try {
       const file = readFileSync(skill.path, "utf-8")
       const body = file.replace(/^---\n[\s\S]*?\n---\n\n?/, "")
+      const assessment = assessProcedure(body, skill.tags)
       upsertSkillManifest({
         skillName: skill.name,
         triggerExamples: [...skill.tags, skill.description].filter(Boolean).slice(0, 6),
-        requiredTools: inferRequiredTools(body),
-        riskLevel: inferSkillRisk(skill.tags, body),
-        successChecks: inferSuccessChecks(body),
-        failureModes: inferFailureModes(body),
+        requiredTools: assessment.requiredTools,
+        riskLevel: assessment.riskLevel,
+        successChecks: assessment.successChecks.length ? assessment.successChecks : inferSuccessChecks(body),
+        failureModes: assessment.failureModes.length ? assessment.failureModes : inferFailureModes(body),
         lastSuccess: skill.lastUsed ?? "",
-        qualityScore: estimateSkillQuality(skill, body),
+        qualityScore: Math.max(estimateSkillQuality(skill, body), assessment.qualityScore),
       })
     } catch {
       // A broken skill should not prevent Marrow from booting.
@@ -361,9 +416,11 @@ export function archiveSkill(name: string): boolean {
       const match = all.find((s) => s.name.toLowerCase().includes(name.toLowerCase()))
       if (!match) return false
       renameSync(match.path, join(ARCHIVE_DIR, match.path.split(/[/\\]/).pop()!))
+      invalidateSkillCaches()
       return true
     }
     renameSync(src, join(ARCHIVE_DIR, `${slug}.md`))
+    invalidateSkillCaches()
     return true
   } catch {
     return false
@@ -440,6 +497,73 @@ export function getSkillsRuntimeContext(): string {
   ].filter(Boolean).join("\n\n")
 }
 
+export function findSkillActivations(message: string, app?: string, limit = 3): SkillActivation[] {
+  const trimmed = message.trim()
+  if (!trimmed || (!looksWorkflowLike(trimmed) && !explicitlyRequestsSkill(trimmed))) return []
+
+  const needle = normalizedPhrase(trimmed)
+  const explicit = explicitlyRequestsSkill(trimmed)
+  return listSkills()
+    .map((skill) => {
+      const ctx: SkillContext = app ? { message: trimmed, app } : { message: trimmed }
+      let score = enhancedRelevanceScore(skill, ctx)
+      const normalizedName = normalizedPhrase(skill.name)
+      const normalizedDesc = normalizedPhrase(skill.description)
+      if (normalizedName && needle.includes(normalizedName)) score += 8
+      if (normalizedDesc && normalizedDesc.length < 80 && needle.includes(normalizedDesc)) score += 5
+      for (const tag of skill.tags) {
+        const normalizedTag = normalizedPhrase(tag)
+        if (normalizedTag && needle.includes(normalizedTag)) score += 3
+      }
+      if (explicit) score += 3
+      return { skill, score }
+    })
+    .filter(({ score }) => score >= (explicit ? 5 : 7))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map(({ skill, score }): SkillActivation | null => {
+      let content = ""
+      try {
+        content = skillBody(skill)
+      } catch {
+        return null
+      }
+      const reason = score >= 12
+        ? "name, tag, or workflow match"
+        : "related saved workflow"
+      return {
+        skill,
+        score,
+        confidence: score >= 12 ? "high" : "medium",
+        reason,
+        content,
+      }
+    })
+    .filter((activation): activation is SkillActivation => activation !== null)
+}
+
+export function buildSkillActivationContext(message: string, app?: string): SkillActivation | null {
+  const [activation] = findSkillActivations(message, app, 1)
+  if (!activation) return null
+
+  const maxChars = 7000
+  const body = activation.content.length > maxChars
+    ? `${activation.content.slice(0, maxChars)}\n\n[Skill truncated. Call skill_view("${activation.skill.name}") if more detail is needed.]`
+    : activation.content
+
+  return {
+    ...activation,
+    content: [
+      `Skill: ${activation.skill.name}`,
+      `Description: ${activation.skill.description}`,
+      activation.skill.tags.length > 0 ? `Tags: ${activation.skill.tags.join(", ")}` : "",
+      `Match: ${activation.confidence} confidence (${activation.reason}, score ${activation.score.toFixed(1)})`,
+      "",
+      body,
+    ].filter(Boolean).join("\n"),
+  }
+}
+
 // ── Internal ──────────────────────────────────────────────────────────────────
 
 function touchStats(skillPath: string): void {
@@ -458,6 +582,7 @@ function touchStats(skillPath: string): void {
       : updated.replace(/^---\n/, `---\nuse_count: ${newCount}\n`)
 
     writeFileSync(skillPath, updated)
+    invalidateSkillCaches()
   } catch { /* non-fatal */ }
 }
 

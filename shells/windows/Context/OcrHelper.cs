@@ -5,7 +5,9 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Diagnostics;
 using System.Threading.Tasks;
+using Marrow.Services;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 
@@ -23,13 +25,20 @@ public static class OcrHelper
 
         try
         {
+            var sw = Stopwatch.StartNew();
             using var ms = new MemoryStream(pngBytes);
-            var ra = ms.AsRandomAccessStream();
+            using var ra = ms.AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(ra);
-            var softwareBitmap = await decoder.GetSoftwareBitmapAsync(
+            using var softwareBitmap = await decoder.GetSoftwareBitmapAsync(
                 BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
 
             var result = await _engine.RecognizeAsync(softwareBitmap);
+            PerfLog.Write("windows.ocr", new
+            {
+                bytes = pngBytes.Length,
+                durationMs = sw.ElapsedMilliseconds,
+                chars = result.Text.Length
+            });
             return result.Text;
         }
         catch

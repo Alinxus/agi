@@ -64,6 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityObserver.start()
         try? audioCapture.start()
         pushToTalkMonitor = PushToTalkMonitor { [weak self] active in
+            if active {
+                self?.ttsPlayer?.stop()
+            }
             self?.audioCapture.setPushToTalkActive(active)
             AmbientDotVM.shared.dotState = active ? .listening : .idle
         }
@@ -99,6 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AmbientDotVM.shared.dotState = .speaking
             islandController?.update(mode: "speaking", detail: "speaking", busy: true)
 
+        case .ttsDone(let cancelled):
+            if cancelled {
+                ttsPlayer?.stop()
+                AmbientDotVM.shared.dotState = .idle
+                islandController?.update(mode: "watching", detail: "watching", busy: false)
+            }
+
         case .proactiveSurface(let text, let requiresConfirmation, let topic, let agentPrompt):
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 AmbientDotVM.shared.dotState = .listening
@@ -116,23 +126,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .automationAction(let action):
             automationExecutor?.execute(action: action)
 
-        case .screenshotRequest(let requestId, let withGrid, let gridColumns, let gridRows):
+        case .screenshotRequest(let requestId, let withGrid, let gridColumns, let gridRows, let includeOcr, let maxDimension):
             guard #available(macOS 12.3, *), let capture = screenCapture else { return }
             Task {
                 do {
                     let image = try await capture.captureOnce(
                         withGrid: withGrid,
                         gridColumns: gridColumns,
-                        gridRows: gridRows
+                        gridRows: gridRows,
+                        includeOcr: includeOcr,
+                        maxDimension: maxDimension
                     )
-                    client.send(type: "screenshot_response", payload: [
+                    var payload: [String: Any] = [
                         "requestId": requestId,
                         "data": image.data.base64EncodedString(),
                         "width": image.width,
                         "height": image.height,
                         "mediaType": "image/png",
                         "gridAnnotated": withGrid,
-                    ])
+                    ]
+                    if let ocrText = image.ocrText, !ocrText.isEmpty {
+                        payload["ocrText"] = ocrText
+                    }
+                    client.send(type: "screenshot_response", payload: payload)
                 } catch {
                     client.send(type: "screenshot_response", payload: [
                         "requestId": requestId,

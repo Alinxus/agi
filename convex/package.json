@@ -1,0 +1,19 @@
+{
+  "name": "@marrow/convex",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "convex dev",
+    "deploy": "convex deploy",
+    "codegen": "convex codegen",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@convex-dev/agent": "latest",
+    "convex": "latest"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

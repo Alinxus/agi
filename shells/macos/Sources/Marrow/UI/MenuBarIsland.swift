@@ -63,30 +63,41 @@ private struct MenuBarIslandView: View {
         case "waiting_for_approval": return .orange
         case "thinking", "working", "learning": return .indigo
         case "understanding": return .cyan
-        default: return .green
+        default: return .mint
+        }
+    }
+
+    var iconName: String {
+        switch vm.mode {
+        case "blocked": return "exclamationmark.triangle.fill"
+        case "waiting_for_approval": return "checkmark.seal.fill"
+        case "thinking", "working", "learning": return "waveform"
+        case "understanding": return "eye.fill"
+        default: return "sparkle"
         }
     }
 
     var body: some View {
         Button(action: onOpen) {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
-                    .shadow(color: color.opacity(vm.busy ? 0.7 : 0.2), radius: vm.busy ? 5 : 1)
+                Image(systemName: iconName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(color)
+                    .frame(width: 14, height: 14)
                 Text(vm.detail)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(.white.opacity(0.92))
                 if vm.busy {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.55)
                         .frame(width: 12, height: 12)
                 } else {
-                    Image(systemName: "text.cursor")
+                    Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.48))
                 }
             }
             .padding(.horizontal, 13)
@@ -94,7 +105,8 @@ private struct MenuBarIslandView: View {
         }
         .buttonStyle(.plain)
         .help("Open Marrow")
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
+        .background(Color.black.opacity(0.78), in: Capsule())
+        .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 1))
+        .shadow(color: color.opacity(vm.busy ? 0.28 : 0.08), radius: vm.busy ? 12 : 4, y: 2)
     }
 }

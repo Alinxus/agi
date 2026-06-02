@@ -9,6 +9,8 @@ PUBLIC_BASE_URL = "https://marrow-cloud.alameencodes.workers.dev"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEEPGRAM_BASE_URL = "https://api.deepgram.com"
 DEFAULT_PLAN_SLUG = "free"
+HOSTED_MODEL_FREE_ENABLED = "1"
+DEEPGRAM_TTS_CENTS_PER_MILLION_CHARS = "1500"
 FIREBASE_PROJECT_ID = "marrow-8d91e"
 # Set FIREBASE_WEB_API_KEY as a Worker secret or var from Firebase project settings.
 
@@ -24,3 +26,5 @@ database_id = "97a415b9-2964-4803-95a0-1dbdf49148e0"
 # WHOP_API_KEY
 # OPENAI_API_KEY
 # DEEPGRAM_API_KEY
+# CONVEX_HTTP_URL
+# CONVEX_INTERNAL_SECRET

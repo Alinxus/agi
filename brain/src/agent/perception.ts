@@ -5,14 +5,14 @@
 // screenshot loops or repeated proactive surfaces.
 
 import { captureRawScreen, hiddenGridPrompt, resolveGridPoint } from "../tools/screen.js"
-import { getProvider } from "../providers/index.js"
+import { getProvider, isHostedModelUnavailable, noteHostedModelUnavailable } from "../providers/index.js"
 import { getAutoExecApps } from "../tools/world_model.js"
 import { getAwarenessContext } from "../context/session_awareness.js"
 import { pushSignal } from "../context/buffer.js"
 import { config } from "../config.js"
 import type { MessageContentPart } from "../../../protocol/types.js"
 
-const INTERVAL_MS = 30_000  // 30s — text reactor handles the fast stuff
+const INTERVAL_MS = 30_000
 
 export interface PerceptionObservation {
   text: string
@@ -35,8 +35,9 @@ export function startPerceptionLoop(onObservation: OnObservation): void {
   if (_running) return
   _running = true
   _onObservation = onObservation
-  console.log("[perception] Visual loop started (30s interval)")
-  setTimeout(tick, INTERVAL_MS)
+  const interval = perceptionIntervalMs()
+  console.log(`[perception] Visual loop started (${Math.round(interval / 1000)}s interval)`)
+  setTimeout(tick, interval)
 }
 
 export function stopPerceptionLoop(): void {
@@ -53,10 +54,14 @@ async function tick(): Promise<void> {
   if (!_busy) {
     try { await analyze() } catch (err) { console.error("[perception] tick error:", err) }
   }
-  if (_running) setTimeout(tick, INTERVAL_MS)
+  if (_running) setTimeout(tick, perceptionIntervalMs())
 }
 
-const BASE_PROMPT = `You are Marrow — a personal AGI living on the user's computer. You check the screen every 30 seconds to see if you can help.
+function perceptionIntervalMs(): number {
+  return INTERVAL_MS
+}
+
+const BASE_PROMPT = `You are Marrow - a personal AGI living on the user's computer. You occasionally check the screen to catch things text signals miss.
 
 What the user is working on right now:
 {{AWARENESS_CONTEXT}}
@@ -149,6 +154,17 @@ async function analyze(): Promise<void> {
       if (chunk.type === "text") raw += chunk.delta
     }
   } catch (err) {
+    if (isHostedModelUnavailable(err)) {
+      noteHostedModelUnavailable(err)
+      console.warn("[perception] Marrow Cloud hosted AI is not enabled; visual perception is paused.")
+      stopPerceptionLoop()
+      return
+    }
+    if (isQuotaLimitError(err)) {
+      console.warn("[perception] Marrow Cloud quota reached; visual perception is paused.")
+      stopPerceptionLoop()
+      return
+    }
     console.error("[perception] Vision call failed:", err)
     return
   }
@@ -167,6 +183,9 @@ async function analyze(): Promise<void> {
   const observation = result["observation"] as string | undefined
   const agentPrompt = result["agentPrompt"] as string | undefined
   if (!observation?.trim()) return
+  if (isInternalMarrowCloudNoise(observation) || (agentPrompt && isInternalMarrowCloudNoise(agentPrompt))) {
+    return
+  }
 
   const autoExecute = !!(result["autoExecute"]) && !(result["requiresConfirmation"])
   let targetX = typeof result["targetX"] === "number" && Number.isFinite(result["targetX"]) ? result["targetX"] : undefined
@@ -188,4 +207,20 @@ async function analyze(): Promise<void> {
     ...(targetX !== undefined ? { targetX } : {}),
     ...(targetY !== undefined ? { targetY } : {}),
   })
+}
+
+function isInternalMarrowCloudNoise(text: string): boolean {
+  const normalized = text.toLowerCase()
+  return normalized.includes("hosted_model_not_enabled") ||
+    normalized.includes("hosted_provider_not_enabled") ||
+    normalized.includes("marrow cloud entitlement")
+}
+
+function isQuotaLimitError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  const msg = err.message.toLowerCase()
+  return msg.includes("monthly_input_token_limit_reached") ||
+    msg.includes("monthly_output_token_limit_reached") ||
+    msg.includes("monthly_model_credit_limit_reached") ||
+    msg.includes("daily_request_limit_reached")
 }

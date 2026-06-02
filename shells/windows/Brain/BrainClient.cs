@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net.WebSockets;
 using System.Text;
@@ -10,6 +11,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Marrow.Services;
 
 namespace Marrow.Brain;
 
@@ -24,10 +26,22 @@ public abstract record BrainEvent
     public record StatusUpdate(string Text) : BrainEvent;
     public record PointerTarget(int X, int Y, string Label, string Text) : BrainEvent;
     public record TtsChunk(byte[] Data) : BrainEvent;
-    public record ScreenshotRequest(string RequestId, bool WithGrid, int GridColumns, int GridRows) : BrainEvent;
+    public record TtsDone(bool Cancelled) : BrainEvent;
+    public record ScreenshotRequest(string RequestId, bool WithGrid, int GridColumns, int GridRows, string Quality, bool IncludeOcr, int MaxDimension) : BrainEvent;
     public record AutomationAction(string PayloadJson) : BrainEvent;  // raw string — JsonElement is invalid after doc disposal
     public record ClarifyQuestion(string Question, string[] Choices) : BrainEvent;
-    public record ApprovalRequest(string Cmd, string Reason) : BrainEvent;
+    public record ApprovalRequest(
+        string Cmd,
+        string Reason,
+        string Title,
+        string Summary,
+        string Risk,
+        string ToolName,
+        string[] SideEffects,
+        string[] DataInvolved,
+        string Rollback,
+        string Verification,
+        string ApproveLabel) : BrainEvent;
     public record TeachStart(string PayloadJson) : BrainEvent;   // legacy alias
     public record CardFlow(string PayloadJson) : BrainEvent;
     public record Error(string Message) : BrainEvent;
@@ -37,7 +51,6 @@ public abstract record BrainEvent
 
 public sealed class BrainClient : IAsyncDisposable
 {
-    private static readonly Uri BrainUri = new("ws://localhost:7700");
     private static readonly Lazy<BrainClient> _instance = new(() => new BrainClient());
     public static BrainClient Instance => _instance.Value;
 
@@ -61,7 +74,9 @@ public sealed class BrainClient : IAsyncDisposable
             try
             {
                 _socket = new ClientWebSocket();
-                await _socket.ConnectAsync(BrainUri, ct);
+                var endpoint = BuildBrainUri();
+                ApplyCloudAuthHeaders(_socket, endpoint);
+                await _socket.ConnectAsync(endpoint, ct);
                 _channel.Writer.TryWrite(new BrainEvent.Connected());
                 await ReceiveLoopAsync(ct);
             }
@@ -72,6 +87,51 @@ public sealed class BrainClient : IAsyncDisposable
             }
         }
     }
+
+    private static Uri BuildBrainUri()
+    {
+        var values = ReadSettings();
+        var api = Value(values, "MARROW_CLOUD_API_URL", "https://marrow-cloud.alameencodes.workers.dev");
+        var builder = new UriBuilder(api.TrimEnd('/'))
+        {
+            Scheme = api.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ? "ws" : "wss",
+            Path = "/v1/device/stream"
+        };
+        return builder.Uri;
+    }
+
+    private static void ApplyCloudAuthHeaders(ClientWebSocket socket, Uri endpoint)
+    {
+        if (endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            endpoint.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var values = ReadSettings();
+        var token = Value(values, "MARROW_CLOUD_TOKEN", "");
+        var deviceSecret = Value(values, "MARROW_CLOUD_DEVICE_SECRET", "");
+        if (!string.IsNullOrWhiteSpace(token))
+            socket.Options.SetRequestHeader("Authorization", $"Bearer {token}");
+        if (!string.IsNullOrWhiteSpace(deviceSecret))
+            socket.Options.SetRequestHeader("x-marrow-device-secret", deviceSecret);
+    }
+
+    private static Dictionary<string, string> ReadSettings()
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var envPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".marrow", ".env");
+        if (!File.Exists(envPath)) return values;
+        foreach (var raw in File.ReadAllLines(envPath))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith("#") || !line.Contains('=')) continue;
+            var parts = line.Split('=', 2);
+            values[parts[0].Trim()] = parts[1].Trim().Trim('"');
+        }
+        return values;
+    }
+
+    private static string Value(Dictionary<string, string> values, string key, string fallback) =>
+        values.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value.Trim() : fallback;
 
     // MARK: — Send
 
@@ -131,6 +191,7 @@ public sealed class BrainClient : IAsyncDisposable
 
         var json = JsonSerializer.Serialize(envelope);
         var bytes = Encoding.UTF8.GetBytes(json);
+        PerfLog.Write("windows.ws_send", new { type, bytes = bytes.Length });
         await _socket.SendAsync(bytes, WebSocketMessageType.Text, true, _cts.Token);
     }
 
@@ -150,7 +211,9 @@ public sealed class BrainClient : IAsyncDisposable
                 sb.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
             } while (!result.EndOfMessage);
 
-            HandleMessage(sb.ToString());
+            var message = sb.ToString();
+            MemoryGuard.NoteLargeTransfer(Encoding.UTF8.GetByteCount(message));
+            HandleMessage(message);
         }
     }
 
@@ -196,14 +259,20 @@ public sealed class BrainClient : IAsyncDisposable
                     ? new BrainEvent.StatusUpdate(t.GetString() ?? "")
                     : null,
                 "tts_chunk" => payload.TryGetProperty("data", out var d)
-                    ? new BrainEvent.TtsChunk(Convert.FromBase64String(d.GetString() ?? ""))
+                    ? CreateTtsChunk(d.GetString() ?? "")
                     : null,
+                "tts_done" => new BrainEvent.TtsDone(
+                    payload.TryGetProperty("cancelled", out var cancelled) &&
+                    cancelled.ValueKind == JsonValueKind.True),
                 "automation_action" => new BrainEvent.AutomationAction(payload.GetRawText()),
                 "screenshot_request" => new BrainEvent.ScreenshotRequest(
                     payload.TryGetProperty("requestId", out var rid) ? rid.GetString() ?? "" : "",
                     payload.TryGetProperty("withGrid", out var wg) && wg.ValueKind == JsonValueKind.True,
                     ReadOptionalInt(payload, "gridColumns", "columns") ?? 64,
-                    ReadOptionalInt(payload, "gridRows", "rows") ?? 36),
+                    ReadOptionalInt(payload, "gridRows", "rows") ?? 36,
+                    payload.TryGetProperty("quality", out var quality) ? quality.GetString() ?? "high" : "high",
+                    payload.TryGetProperty("includeOcr", out var ocr) && ocr.ValueKind == JsonValueKind.True,
+                    ReadOptionalInt(payload, "maxDimension") ?? 0),
                 "clarify_question" => new BrainEvent.ClarifyQuestion(
                     payload.TryGetProperty("question", out var q) ? q.GetString() ?? "" : "",
                     payload.TryGetProperty("choices", out var ch) && ch.ValueKind == JsonValueKind.Array
@@ -211,7 +280,16 @@ public sealed class BrainClient : IAsyncDisposable
                         : Array.Empty<string>()),
                 "approval_request" => new BrainEvent.ApprovalRequest(
                     payload.TryGetProperty("cmd", out var cmd) ? cmd.GetString() ?? "" : "",
-                    payload.TryGetProperty("reason", out var rsn) ? rsn.GetString() ?? "" : ""),
+                    payload.TryGetProperty("reason", out var rsn) ? rsn.GetString() ?? "" : "",
+                    payload.TryGetProperty("title", out var title) ? title.GetString() ?? "Review action" : "Review action",
+                    payload.TryGetProperty("summary", out var summary) ? summary.GetString() ?? "" : "",
+                    payload.TryGetProperty("risk", out var risk) ? risk.GetString() ?? "medium" : "medium",
+                    payload.TryGetProperty("toolName", out var toolName) ? toolName.GetString() ?? "" : "",
+                    ReadStringArray(payload, "sideEffects"),
+                    ReadStringArray(payload, "dataInvolved"),
+                    payload.TryGetProperty("rollback", out var rollback) ? rollback.GetString() ?? "" : "",
+                    payload.TryGetProperty("verification", out var verification) ? verification.GetString() ?? "" : "",
+                    payload.TryGetProperty("approveLabel", out var approveLabel) ? approveLabel.GetString() ?? "Approve" : "Approve"),
                 "teach_start"      => new BrainEvent.CardFlow(payload.GetRawText()),
                 "card_flow_start"  => new BrainEvent.CardFlow(payload.GetRawText()),
                 "error" => new BrainEvent.Error(
@@ -226,6 +304,13 @@ public sealed class BrainClient : IAsyncDisposable
         {
             _channel.Writer.TryWrite(new BrainEvent.Error($"Parse error: {ex.Message}"));
         }
+    }
+
+    private static BrainEvent.TtsChunk CreateTtsChunk(string base64)
+    {
+        var data = Convert.FromBase64String(base64);
+        MemoryGuard.NoteLargeTransfer(data.Length + base64.Length);
+        return new BrainEvent.TtsChunk(data);
     }
 
     private static double? ReadOptionalDouble(JsonElement root, params string[] keys)
@@ -248,6 +333,16 @@ public sealed class BrainClient : IAsyncDisposable
             if (value.ValueKind == JsonValueKind.String && int.TryParse(value.GetString(), out n)) return n;
         }
         return null;
+    }
+
+    private static string[] ReadStringArray(JsonElement root, string key)
+    {
+        if (!root.TryGetProperty(key, out var value) || value.ValueKind != JsonValueKind.Array)
+            return Array.Empty<string>();
+        return value.EnumerateArray()
+            .Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() ?? "" : item.ToString())
+            .Where(item => !string.IsNullOrWhiteSpace(item))
+            .ToArray();
     }
 
     public async ValueTask DisposeAsync()

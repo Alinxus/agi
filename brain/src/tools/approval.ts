@@ -1,6 +1,6 @@
 // Dangerous command approval — interactive WS-based approval for risky shell commands.
 // Patterns ported from hermes-agent/tools/approval.py.
-import type { ToolResult } from "../../../protocol/types.js"
+import type { RiskLevel } from "../../../protocol/types.js"
 
 const DANGEROUS_PATTERNS: Array<{ re: RegExp; reason: string; autoBlock: boolean }> = [
   { re: /rm\s+-rf?\s+[\/~]/, reason: "recursive delete from root or home", autoBlock: false },
@@ -38,16 +38,48 @@ export function checkCommandDanger(cmd: string): DangerCheck {
   return { dangerous: false, autoBlock: false }
 }
 
-type ApprovalCallback = (cmd: string, reason: string) => Promise<boolean>
+export interface ApprovalRequest {
+  cmd: string
+  reason: string
+  title: string
+  summary: string
+  risk: RiskLevel
+  toolName: string
+  input: Record<string, unknown>
+  sideEffects: string[]
+  dataInvolved: string[]
+  rollback: string
+  verification: string
+  approveLabel: string
+}
+
+type ApprovalCallback = (request: ApprovalRequest) => Promise<boolean>
 let _approvalCallback: ApprovalCallback | null = null
 
 export function setApprovalCallback(fn: ApprovalCallback): void {
   _approvalCallback = fn
 }
 
-export async function requestApproval(cmd: string, reason: string): Promise<boolean> {
+export async function requestApproval(request: ApprovalRequest | string, reason = ""): Promise<boolean> {
   if (!_approvalCallback) return false  // no callback = deny by default for safety
   try {
-    return await _approvalCallback(cmd, reason)
+    return await _approvalCallback(typeof request === "string" ? fallbackRequest(request, reason) : request)
   } catch { return false }
+}
+
+function fallbackRequest(cmd: string, reason: string): ApprovalRequest {
+  return {
+    cmd,
+    reason,
+    title: "Review action",
+    summary: cmd,
+    risk: "medium",
+    toolName: "",
+    input: {},
+    sideEffects: ["Local or external state may change."],
+    dataInvolved: [],
+    rollback: "Verify state and reverse with the corresponding tool when possible.",
+    verification: "Inspect returned result and relevant state after the action.",
+    approveLabel: "Approve",
+  }
 }

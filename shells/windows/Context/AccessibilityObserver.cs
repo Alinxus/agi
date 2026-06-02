@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Windows.Automation;
 using Marrow.Brain;
+using Marrow.Services;
 
 namespace Marrow.Context;
 
@@ -38,7 +39,8 @@ public sealed class AccessibilityObserver : IDisposable
     {
         _focusHandler = OnFocusChanged;
         Automation.AddAutomationFocusChangedEventHandler(_focusHandler);
-        _pollTimer = new System.Threading.Timer(_ => Poll(), null, 0, 1000);
+        var interval = PerfLog.LowPowerMode ? 3000 : 1000;
+        _pollTimer = new System.Threading.Timer(_ => Poll(), null, 0, interval);
     }
 
     public void Stop()
@@ -186,13 +188,13 @@ public sealed class AccessibilityObserver : IDisposable
 
             // If UIAutomation returned very little (e.g. Chrome rendering web content),
             // fall back to Windows OCR on a screenshot
-            if (uiaText.Length < 120 && DateTime.UtcNow - _lastOcrAt > TimeSpan.FromSeconds(45))
+            if (!PerfLog.LowPowerMode && uiaText.Length < 120 && DateTime.UtcNow - _lastOcrAt > TimeSpan.FromSeconds(45))
             {
                 try
                 {
                     _lastOcrAt = DateTime.UtcNow;
                     var capture = new ScreenCapture();
-                    var (b64, _, _) = await capture.CaptureAsync();
+                    var (b64, _, _) = await capture.CaptureAsync(false, 64, 36, "low", 1280);
                     var png = Convert.FromBase64String(b64);
                     var ocrText = await OcrHelper.ExtractTextAsync(png);
                     if (ocrText.Length > uiaText.Length)

@@ -51,6 +51,10 @@ const clickFirst = await executeScreenTool("click_grid_cell", { cell: 1 })
 assert(clickFirst.success, "click_grid_cell cell 1 should succeed")
 assert(actions.at(-1)?.["type"] === "mouse_click", "cell 1 should send mouse_click")
 assert(actions.at(-1)?.["x"] === 15 && actions.at(-1)?.["y"] === 15, "cell 1 center should be 15,15")
+const clickFirstData = asRecord(clickFirst.data)
+const clickFirstVerification = asRecord(clickFirstData["verification"])
+assert(clickFirstVerification["changed"] === false, "click_grid_cell should report unchanged when before/after screenshots match")
+assert(typeof clickFirstVerification["next"] === "string", "click_grid_cell should include recovery guidance")
 
 const clickLast = await executeScreenTool("click_grid_cell", { cell: 2304 })
 assert(clickLast.success, "click_grid_cell cell 2304 should succeed")
@@ -75,6 +79,7 @@ assert(typed.success, "type_into_grid_cell should succeed")
 assert(actions.at(-2)?.["type"] === "mouse_click", "type should click first")
 assert(actions.at(-1)?.["type"] === "keyboard_type", "type should send keyboard_type")
 assert(actions.at(-1)?.["text"] === "hello", "type should send expected text")
+assert(asRecord(asRecord(typed.data)["verification"])["changed"] === false, "type_into_grid_cell should include a post-action change check")
 
 const card = await executeCardFlowTool("card_flow", {
   topic: "Grid anchor",

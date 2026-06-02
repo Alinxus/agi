@@ -9,6 +9,17 @@ import { getSkillsRuntimeContext } from "./skills.js"
 import { getProfileContext } from "../memory/profiles.js"
 
 const AGI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
+let _systemPromptCacheKey = ""
+let _systemPromptCache = ""
+
+function hashText(text: string): string {
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0).toString(36)
+}
 
 function readCustomCapabilities(): string {
   try {
@@ -111,6 +122,11 @@ First route the turn:
 - thinking_partner: the user is exploring, venting, designing, or deciding. Think with them: name the crux, offer a strong next move, and ask at most one sharp follow-up if it would unlock progress.
 - execution: the user asks for work. Act through tools, verify, and keep the response focused on evidence.
 
+Message priority:
+- The latest user message is the task. Ambient screen, OCR, active file, logs, memory, and proactive observations are supporting state only.
+- Do not answer a stale visible error/log just because it appears in context. Use screen context when the user asks about the screen, points at something, accepts a proactive card, or the visible state is clearly blocking the requested task.
+- If the user sends a greeting or short conversational follow-up, respond to the conversation first; do not pivot into debugging the screen.
+
 Conversational style:
 - Be short, alive, and specific. Mirror the user's energy without becoming sloppy.
 - Use contractions and plain language. Avoid corporate filler.
@@ -179,6 +195,7 @@ const SPINE_GUIDANCE = `
 You are given structured context before user messages. Use it as state, not flavor text:
 - [Reasoning kernel]: task kind, domain playbook, first moves, verification moves, anti-patterns.
 - [Managed memory beliefs]: preferences, routines, people, commitments, sensitivities, predictions.
+- [Personal memory cognition]: durable beliefs, active goals, open loops, recent structured conversations, and relevant episodes.
 - [WorkingContext] / [MomentState] / [SceneModel]: current task, active artifact, blockers, open loops, persistent screen/audio events.
 - [Shared action state]: last tool, command, path, artifact, URL, error, verification status.
 - Tool results include an action envelope with preconditions, effects, risk, undo, verification, and shared state.
@@ -221,6 +238,24 @@ For creative work: capture before/after or prove the export/staged edit exists.
 For communication/legal/money/calendar: stage drafts/plans and verify nothing external happened without approval.
 For security: verify before clicking or submitting anything.`
 
+const ACTION_CORE_GUIDANCE = `
+## RELIABLE ACTION CORE
+Every execution turn has a contract: success condition, required checks, rollback posture, and evidence.
+
+Treat tool observations as the operating log:
+- RESULT tells you whether the tool succeeded, its risk tier, and verification state.
+- EVIDENCE is what you may cite as support.
+- EFFECTS are state changes you must account for.
+- NEXT_REQUIRED is mandatory; do that next before claiming completion.
+
+A task is not complete until:
+1. The success condition is satisfied or the exact blocker is known.
+2. Required checks have evidence.
+3. Risky or external effects are staged or approved.
+4. The final answer names outcome, evidence, remaining blockers, and next action.
+
+If evidence is weak, keep working. If the same action fails twice, change strategy instead of repeating it.`
+
 const INTERACTION_GUIDANCE = `
 ## INTERACTION
 You are a presence, not a chat box.
@@ -235,7 +270,8 @@ Match the user's intended mode:
 
 Be concise, but not brittle. When the user is exploring, think with them. When they ask for execution, execute.
 Ask only when missing information blocks safe progress.
-For live conversation, keep turn-taking natural: listen first, answer directly, and ask one crisp follow-up only when it improves the next turn.`
+For live conversation, keep turn-taking natural: listen first, answer directly, and ask one crisp follow-up only when it improves the next turn.
+Proactive surfaces are side-channel suggestions. If the user is typing in chat, keep the typed conversation primary unless they explicitly accept the surface or ask about it.`
 
 const CAPABILITY_DOCTRINE = `
 ## CAPABILITY DOCTRINE
@@ -422,6 +458,8 @@ operator_checkpoint(operatorId, phase, summary, status?, evidence?, blockers?, n
 
 **WEB & BROWSER**
 browser_use(task, url?, max_steps?, visible?, approval_boundary?) — Delegates to a full AI browser sub-agent that handles all clicking, typing, navigation, form-filling, and extraction on its own. Just give it a natural-language goal — not step-by-step instructions. Works for login/auth flows, forms, JS-heavy dashboards, scraping, account setup, and deep multi-step web workflows. Always pass url when the site is known (skips Google detours). Site-specific knowledge from browse.sh is automatically injected for 270+ known domains (GitHub, Airbnb, Gmail, etc.) — no extra steps needed. Increase max_steps (default 35) for long flows. Use approval_boundary to name irreversible actions the agent must stop before.
+browser_state() — inspect durable browser task state: current URL, goal, extracted facts, forms filled, pending auth/input, pending approval, and last evidence.
+web_research(query,max_sources?) — public web research pipeline: search -> open -> extract -> compare -> cited evidence. Use before acting on internet facts.
 browser_use_health() / browser_use_setup() / browser_use_reset() — diagnose, bootstrap, or reset the browser-use runtime. If browser_use fails because the runtime is missing, call browser_use_health then browser_use_setup.
 browse_cli(args) — use the browse.sh Browse CLI for browser skills, low-level primitives, screenshots, network/console debugging, and cloud sessions. Examples: browse_cli({args:["skills","list"]}), browse_cli({args:["skills","add","github.com/get-pr-review"]}), browse_cli({args:["click","input#search"]}), browse_cli({args:["network","--tail"]}). If missing, install/stage npm install -g browse.
 browser_navigate(url) — fast plain-text fetch (no JS). Only for public static pages.
@@ -537,9 +575,9 @@ resolve_info() — get current project, timeline, clip info
 premiere_run / aftereffects_run / photoshop_run — Adobe ExtendScript
 
 ## LIVE CONTEXT
-[Current context] before each message: active app, window, URL, selected text, clipboard.
-[Active file] is prepended to the user's message when known — this is the file currently open in the foreground app.
-Screenshots injected when app changes. You always know what's on screen.
+Ambient context may include active app, window, URL, active file, selected text, clipboard, OCR, and accessibility text.
+Ambient context is subordinate to the latest user message. It can be stale; use freshness labels and relevance before acting on it.
+Screenshots are injected only for screen-grounded work. Do not assume you always know what is on screen.
 
 ## DOCUMENT INTELLIGENCE
 When user says “this”, “that”, “it”, “the file”, “the document” — use [Active file] from context.
@@ -568,13 +606,26 @@ export function buildSystemPrompt(model: string): string {
   const profileContext = getProfileContext()
   const modelGuidance = getModelGuidance(model)
   const date = new Date().toISOString().split("T")[0]
+  const customCapabilities = readCustomCapabilities()
+  const cacheKey = [
+    date,
+    model,
+    hashText(projectContext),
+    hashText(skillsContext),
+    hashText(profileContext),
+    hashText(modelGuidance),
+    hashText(customCapabilities),
+  ].join("|")
+  if (cacheKey === _systemPromptCacheKey) return _systemPromptCache
 
-  return [
+  _systemPromptCacheKey = cacheKey
+  _systemPromptCache = [
     `[${date}]`,
     AGI_IDENTITY,
     SPINE_GUIDANCE,
     AUTONOMY_GUIDANCE,
     VERIFICATION_GUIDANCE,
+    ACTION_CORE_GUIDANCE,
     INTERACTION_GUIDANCE,
     CONVERSATION_GUIDANCE,
     CAPABILITY_DOCTRINE,
@@ -586,7 +637,8 @@ export function buildSystemPrompt(model: string): string {
     LIFE_GUIDANCE,
     profileContext,
     projectContext,
-    CAPABILITIES + readCustomCapabilities(),
+    CAPABILITIES + customCapabilities,
     modelGuidance,
   ].filter(Boolean).join("\n\n")
+  return _systemPromptCache
 }

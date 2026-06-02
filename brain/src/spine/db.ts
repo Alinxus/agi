@@ -744,6 +744,26 @@ export function recordOutcomeEvent(input: OutcomeEventRecord): string {
   return id
 }
 
+export function updateLatestOutcomeFeedback(input: {
+  reaction: OutcomeEventRecord["userReaction"]
+  usefulnessScore: number
+  withinMs?: number
+}): boolean {
+  const since = Date.now() - (input.withinMs ?? 15 * 60_000)
+  const row = getDb().prepare(`
+    SELECT id FROM outcome_events
+    WHERE ts >= ?
+    ORDER BY ts DESC LIMIT 1
+  `).get(since) as { id: string } | undefined
+  if (!row) return false
+  getDb().prepare(`
+    UPDATE outcome_events
+    SET user_reaction = ?, usefulness_score = ?
+    WHERE id = ?
+  `).run(input.reaction, Math.max(0, Math.min(1, input.usefulnessScore)), row.id)
+  return true
+}
+
 export function recordProactiveOpportunity(input: ProactiveOpportunityRecord): string {
   const id = uuidv4()
   getDb().prepare(`

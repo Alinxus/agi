@@ -16,6 +16,7 @@ const checks = [
       system.includes("MARROW SPINE") &&
       system.includes("[Reasoning kernel]") &&
       system.includes("[Managed memory beliefs]") &&
+      system.includes("[Personal memory cognition]") &&
       system.includes("[Shared action state]"),
   },
   {
@@ -31,6 +32,15 @@ const checks = [
       system.includes("action.verification.status") &&
       system.includes("needs_verification") &&
       system.includes("Verify before claiming completion"),
+  },
+  {
+    name: "system-reliable-action-core",
+    ok:
+      system.includes("RELIABLE ACTION CORE") &&
+      system.includes("NEXT_REQUIRED is mandatory") &&
+      system.includes("success condition") &&
+      system.includes("required checks") &&
+      system.includes("remaining blockers"),
   },
   {
     name: "system-capability-doctrine",

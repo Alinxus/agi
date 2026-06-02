@@ -216,6 +216,9 @@ function confidenceFor(snapshot: ContextSnapshot, currentTask: string, inferredG
   if (snapshot.windowTitle) score += 0.15
   if (snapshot.windowText) score += 0.15
   if (snapshot.activeUrl || snapshot.selectedText) score += 0.1
+  if (snapshot.screenOcrText || snapshot.accessibilityText) score += 0.1
+  if (snapshot.openWindows.length > 0) score += 0.05
+  if (snapshot.shellPlatform || snapshot.shellCapabilities.length > 0) score += 0.05
   if (currentTask && inferredGoal) score += 0.1
   return Math.min(0.95, score)
 }

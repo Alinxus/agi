@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Foundation
 
 enum MarrowSettingsStore {
     static var marrowDir: URL {
@@ -22,10 +23,22 @@ enum MarrowSettingsStore {
     static func needsOnboarding() -> Bool {
         let values = read()
         let hostedKeys = [
-            "MARROW_CLOUD_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
             "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY"
         ]
-        return hostedKeys.allSatisfy { (values[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return !hasCloudDeviceSession(values)
+            && hostedKeys.allSatisfy { (values[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            && !hasLocalModel(values)
+    }
+
+    static func hasCloudDeviceSession(_ values: [String: String]) -> Bool {
+        !(values["MARROW_CLOUD_TOKEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !(values["MARROW_CLOUD_DEVICE_SECRET"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func hasLocalModel(_ values: [String: String]) -> Bool {
+        (values["DEFAULT_MODEL"] ?? "").hasPrefix("ollama/")
+            || (values["AGENT_MODEL"] ?? "").hasPrefix("ollama/")
     }
 
     static func read() -> [String: String] {
@@ -46,7 +59,7 @@ enum MarrowSettingsStore {
         var existing = read()
         for (key, value) in values { existing[key] = value }
         let preferred = [
-            "MARROW_CLOUD_API_URL", "MARROW_CLOUD_TOKEN",
+            "MARROW_CLOUD_API_URL", "MARROW_CLOUD_TOKEN", "MARROW_CLOUD_REFRESH_TOKEN", "MARROW_CLOUD_DEVICE_SECRET",
             "MARROW_MEMORY_SYNC", "MARROW_CONVERSATION_SYNC", "MARROW_TRAINING_OPT_IN", "MARROW_TELEMETRY",
             "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
             "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
@@ -76,12 +89,39 @@ enum MarrowSettingsStore {
     }
 }
 
+private struct DeviceStartResponse: Decodable {
+    let device_code: String
+    let device_secret: String?
+    let verification_uri: String
+    let interval: Int?
+}
+
+private struct DevicePollResponse: Decodable {
+    let approved: Bool?
+    let access_token: String?
+    let refresh_token: String?
+}
+
+private struct EntitlementResponse: Decodable {
+    let name: String?
+    let hosted_model_default: String?
+}
+
+private enum CloudHttpError: Error {
+    case invalidUrl
+    case expired
+    case http(Int, String)
+}
+
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var openAIKey = ""
     @State private var marrowCloudApiUrl = "https://marrow-cloud.alameencodes.workers.dev"
     @State private var marrowCloudToken = ""
+    @State private var marrowCloudRefreshToken = ""
+    @State private var marrowCloudDeviceSecret = ""
+    @State private var signInBusy = false
     @State private var anthropicKey = ""
     @State private var openRouterKey = ""
     @State private var geminiKey = ""
@@ -120,6 +160,11 @@ struct SettingsView: View {
     @State private var customInstructions = ""
     @State private var status = ""
 
+    private var hasCloudDeviceSession: Bool {
+        !marrowCloudToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !marrowCloudDeviceSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         ScrollView {
         VStack(alignment: .leading, spacing: 14) {
@@ -134,12 +179,22 @@ struct SettingsView: View {
             HStack {
                 TextField("Marrow Cloud API URL", text: $marrowCloudApiUrl)
                     .textFieldStyle(.roundedBorder)
-                SecureField("Marrow Cloud token", text: $marrowCloudToken)
-                    .textFieldStyle(.roundedBorder)
+                Button(signInBusy ? "Signing in..." : (hasCloudDeviceSession ? "Refresh sign-in" : "Sign in with Firebase")) {
+                    Task { await signInCloud() }
+                }
+                .disabled(signInBusy)
             }
-            Text(marrowCloudToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Local/free mode. Hosted Marrow Cloud models and voice need sign-in for abuse/rate limits." : "Signed in. Hosted Marrow Cloud services are available when your plan allows them.")
+            Text(hasCloudDeviceSession ? "Signed in. Hosted Marrow Cloud services are available under your plan limits." : (marrowCloudToken.isEmpty ? "Local/free mode. Hosted models and voice turn on after sign-in." : "Cloud session needs refresh. Sign in again to bind this Mac securely."))
                 .foregroundStyle(.secondary)
                 .font(.system(size: 12))
+            DisclosureGroup("Advanced account tokens") {
+                SecureField("Marrow Cloud token", text: $marrowCloudToken)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Refresh token", text: $marrowCloudRefreshToken)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Device secret", text: $marrowCloudDeviceSecret)
+                    .textFieldStyle(.roundedBorder)
+            }
 
             Text("Local fallback")
                 .font(.system(size: 13, weight: .semibold))
@@ -299,6 +354,8 @@ struct SettingsView: View {
         let values = MarrowSettingsStore.read()
         marrowCloudApiUrl = values["MARROW_CLOUD_API_URL"] ?? marrowCloudApiUrl
         marrowCloudToken = values["MARROW_CLOUD_TOKEN"] ?? ""
+        marrowCloudRefreshToken = values["MARROW_CLOUD_REFRESH_TOKEN"] ?? ""
+        marrowCloudDeviceSecret = values["MARROW_CLOUD_DEVICE_SECRET"] ?? ""
         memoryCloudSync = (values["MARROW_MEMORY_SYNC"] ?? "local") == "cloud"
         conversationCloudSync = (values["MARROW_CONVERSATION_SYNC"] ?? "local") == "cloud"
         trainingOptIn = (values["MARROW_TRAINING_OPT_IN"] ?? "0") == "1"
@@ -317,7 +374,7 @@ struct SettingsView: View {
         deepgramModel = values["DEEPGRAM_MODEL"] ?? deepgramModel
         defaultModel = values["DEFAULT_MODEL"] ?? defaultModel
         agentModel = values["AGENT_MODEL"] ?? agentModel
-        deepgramTTS = (values["DEEPGRAM_TTS"] ?? (marrowCloudToken.isEmpty ? "0" : "1")) == "1"
+        deepgramTTS = (values["DEEPGRAM_TTS"] ?? (MarrowSettingsStore.hasCloudDeviceSession(values) ? "1" : "0")) == "1"
         wakeWord = (values["MARROW_WAKE_WORD"] ?? "0") == "1"
         emailAddress = values["EMAIL_ADDRESS"] ?? ""
         emailPassword = values["EMAIL_PASSWORD"] ?? ""
@@ -338,9 +395,154 @@ struct SettingsView: View {
         customInstructions = MarrowSettingsStore.readCustomCapabilities()
     }
 
+    private func signInCloud() async {
+        let apiUrl = marrowCloudApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !apiUrl.isEmpty else {
+            status = "Enter your Marrow Cloud API URL first."
+            return
+        }
+
+        signInBusy = true
+        defer { signInBusy = false }
+
+        do {
+            status = "Starting Firebase sign-in..."
+            let startBody: [String: String] = [
+                "device_name": Host.current().localizedName ?? "Mac",
+                "platform": "macos",
+            ]
+            let startData = try await postJson("\(apiUrl)/v1/device/start", body: startBody)
+            let start = try JSONDecoder().decode(DeviceStartResponse.self, from: startData)
+            guard !start.device_code.isEmpty, !start.verification_uri.isEmpty else {
+                status = "Cloud sign-in response was missing a device code."
+                return
+            }
+
+            if let url = URL(string: start.verification_uri) {
+                NSWorkspace.shared.open(url)
+            }
+            status = "Browser opened. Finish Firebase sign-in, then keep this window open."
+            let interval = max(start.interval ?? 3, 2)
+
+            for attempt in 0..<120 {
+                try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+                if attempt > 0 && attempt % 5 == 0 {
+                    status = "Waiting for Firebase sign-in... \(attempt * interval)s"
+                }
+
+                let pollBody = [
+                    "device_code": start.device_code,
+                    "device_secret": start.device_secret ?? "",
+                ]
+                let pollData: Data
+                do {
+                    pollData = try await postJson("\(apiUrl)/v1/device/poll", body: pollBody)
+                } catch CloudHttpError.expired {
+                    status = "Cloud sign-in expired. Try again."
+                    return
+                } catch {
+                    continue
+                }
+
+                let poll = try JSONDecoder().decode(DevicePollResponse.self, from: pollData)
+                guard poll.approved == true else { continue }
+                guard let token = poll.access_token, !token.isEmpty else {
+                    status = "Cloud sign-in finished but no token was returned."
+                    return
+                }
+
+                marrowCloudToken = token
+                marrowCloudRefreshToken = poll.refresh_token ?? ""
+                marrowCloudDeviceSecret = start.device_secret ?? ""
+                defaultModel = "marrow/gpt-4o-mini"
+                agentModel = "marrow/gpt-5.4"
+                deepgramTTS = true
+                try saveCloudTokens(apiUrl: apiUrl)
+                await refreshCloudPlanStatus()
+                status = "Signed in with Firebase. Restart Marrow to load hosted model and voice settings."
+                return
+            }
+
+            status = "Cloud sign-in timed out. Try again."
+        } catch {
+            status = "Cloud sign-in failed: \(describeCloudError(error))"
+        }
+    }
+
+    private func refreshCloudPlanStatus() async {
+        let apiUrl = marrowCloudApiUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(apiUrl)/v1/entitlements"), !marrowCloudToken.isEmpty else { return }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(marrowCloudToken)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let entitlement = try JSONDecoder().decode(EntitlementResponse.self, from: data)
+            let model = entitlement.hosted_model_default ?? ""
+            status = model.isEmpty
+                ? "Signed in: \(entitlement.name ?? "Marrow Cloud")."
+                : "Signed in: \(entitlement.name ?? "Marrow Cloud"). Hosted model: \(model)."
+        } catch {
+            // Keep signed-in state visible if the network is unavailable.
+        }
+    }
+
+    private func saveCloudTokens(apiUrl: String) throws {
+        try MarrowSettingsStore.write([
+            "MARROW_CLOUD_API_URL": apiUrl,
+            "MARROW_CLOUD_TOKEN": marrowCloudToken,
+            "MARROW_CLOUD_REFRESH_TOKEN": marrowCloudRefreshToken,
+            "MARROW_CLOUD_DEVICE_SECRET": marrowCloudDeviceSecret,
+            "MARROW_MEMORY_SYNC": "local",
+            "MARROW_CONVERSATION_SYNC": "local",
+            "MARROW_TRAINING_OPT_IN": "0",
+            "MARROW_TELEMETRY": "1",
+            "DEEPGRAM_USE_CLOUD": "1",
+            "DEEPGRAM_TTS": "1",
+            "DEFAULT_MODEL": "marrow/gpt-4o-mini",
+            "AGENT_MODEL": "marrow/gpt-5.4",
+        ])
+    }
+
+    private func postJson(_ urlString: String, body: [String: String]) async throws -> Data {
+        guard let url = URL(string: urlString) else { throw CloudHttpError.invalidUrl }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(statusCode) else {
+            if statusCode == 410 { throw CloudHttpError.expired }
+            throw CloudHttpError.http(statusCode, extractJsonError(data))
+        }
+        return data
+    }
+
+    private func extractJsonError(_ data: Data) -> String {
+        guard
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let error = obj["error"] as? String
+        else { return "" }
+        return error
+    }
+
+    private func describeCloudError(_ error: Error) -> String {
+        if case CloudHttpError.http(let statusCode, let message) = error {
+            if message == "firebase_web_auth_not_configured" {
+                return "Firebase sign-in is not configured yet."
+            }
+            if message == "whop_auth_removed_use_firebase" {
+                return "Legacy Whop login was removed. Sign-in now uses Firebase."
+            }
+            return message.isEmpty ? "HTTP \(statusCode)" : "\(message) (\(statusCode))"
+        }
+        return error.localizedDescription
+    }
+
     private func save() {
         do {
-            let hasCloud = !marrowCloudToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasCloud = hasCloudDeviceSession
             let savedDefault = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (hasCloud ? "marrow/gpt-4o-mini" : "ollama/llama3.1")
                 : defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -350,6 +552,8 @@ struct SettingsView: View {
             try MarrowSettingsStore.write([
                 "MARROW_CLOUD_API_URL": marrowCloudApiUrl.trimmingCharacters(in: .whitespacesAndNewlines),
                 "MARROW_CLOUD_TOKEN": marrowCloudToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                "MARROW_CLOUD_REFRESH_TOKEN": marrowCloudRefreshToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                "MARROW_CLOUD_DEVICE_SECRET": marrowCloudDeviceSecret.trimmingCharacters(in: .whitespacesAndNewlines),
                 "MARROW_MEMORY_SYNC": memoryCloudSync ? "cloud" : "local",
                 "MARROW_CONVERSATION_SYNC": conversationCloudSync ? "cloud" : "local",
                 "MARROW_TRAINING_OPT_IN": trainingOptIn ? "1" : "0",

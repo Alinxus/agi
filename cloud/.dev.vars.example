@@ -4,3 +4,10 @@ WHOP_CLIENT_SECRET=replace-with-whop-client-secret
 WHOP_WEBHOOK_SECRET=replace-with-whop-webhook-secret
 WHOP_API_KEY=replace-with-whop-api-key
 OPENAI_API_KEY=replace-with-openai-api-key
+DEEPGRAM_API_KEY=replace-with-deepgram-api-key
+HOSTED_MODEL_FREE_ENABLED=1
+DEEPGRAM_TTS_CENTS_PER_MILLION_CHARS=1500
+CONVEX_HTTP_URL=https://your-deployment.convex.site
+CONVEX_INTERNAL_SECRET=replace-with-shared-worker-convex-secret
+# Optional JSON override, values are cents per 1M tokens:
+# OPENAI_MODEL_PRICING_JSON={"gpt-4o-mini":{"input_cents_per_million":15,"output_cents_per_million":60}}

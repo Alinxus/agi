@@ -178,6 +178,8 @@ export interface ScreenshotRequestPayload {
   withGrid?: boolean
   gridColumns?: number
   gridRows?: number
+  includeOcr?: boolean
+  maxDimension?: number
 }
 
 export interface ScreenshotResponsePayload {

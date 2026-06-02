@@ -11,11 +11,13 @@ import CoreMedia
 import ImageIO
 import AppKit
 import CoreText
+import Vision
 
 public struct CapturedImage {
     public let data: Data
     public let width: Int
     public let height: Int
+    public let ocrText: String?
 }
 
 @available(macOS 12.3, *)
@@ -27,6 +29,8 @@ public final class ScreenCapture: NSObject {
     private var pendingWithGrid = false
     private var pendingGridColumns = 64
     private var pendingGridRows = 36
+    private var pendingIncludeOcr = false
+    private var pendingMaxDimension = 0
 
     public func setup() async {
         do {
@@ -46,7 +50,9 @@ public final class ScreenCapture: NSObject {
     public func captureOnce(
         withGrid: Bool = false,
         gridColumns: Int = 64,
-        gridRows: Int = 36
+        gridRows: Int = 36,
+        includeOcr: Bool = false,
+        maxDimension: Int = 0
     ) async throws -> CapturedImage {
         guard let filter else {
             throw NSError(domain: "ScreenCapture", code: 1,
@@ -58,6 +64,8 @@ public final class ScreenCapture: NSObject {
             self.pendingWithGrid = withGrid
             self.pendingGridColumns = gridColumns
             self.pendingGridRows = gridRows
+            self.pendingIncludeOcr = includeOcr
+            self.pendingMaxDimension = maxDimension
 
             let config = SCStreamConfiguration()
             config.width = 2560
@@ -102,6 +110,8 @@ extension ScreenCapture: SCStreamOutput {
             let withGrid = self.pendingWithGrid
             let gridColumns = self.pendingGridColumns
             let gridRows = self.pendingGridRows
+            let includeOcr = self.pendingIncludeOcr
+            let maxDimension = self.pendingMaxDimension
             self.pendingCapture = nil
 
             let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
@@ -114,9 +124,14 @@ extension ScreenCapture: SCStreamOutput {
                 return
             }
 
-            let outputImage = withGrid
-                ? drawInternalGrid(on: cgImage, columns: gridColumns, rows: gridRows) ?? cgImage
-                : cgImage
+            let resizedImage = resizeIfNeeded(cgImage, maxDimension: maxDimension) ?? cgImage
+            let outputImage: CGImage
+            if withGrid {
+                outputImage = drawInternalGrid(on: resizedImage, columns: gridColumns, rows: gridRows) ?? resizedImage
+            } else {
+                outputImage = resizedImage
+            }
+            let ocrText = includeOcr ? recognizeText(in: resizedImage) : nil
 
             guard let data = cgImageToPNG(outputImage) else {
                 continuation.resume(throwing: NSError(domain: "ScreenCapture", code: 2,
@@ -127,9 +142,47 @@ extension ScreenCapture: SCStreamOutput {
             continuation.resume(returning: CapturedImage(
                 data: data,
                 width: outputImage.width,
-                height: outputImage.height
+                height: outputImage.height,
+                ocrText: ocrText
             ))
         }
+    }
+}
+
+private func resizeIfNeeded(_ image: CGImage, maxDimension: Int) -> CGImage? {
+    guard maxDimension > 0, max(image.width, image.height) > maxDimension else { return image }
+    let scale = CGFloat(maxDimension) / CGFloat(max(image.width, image.height))
+    let width = max(1, Int(CGFloat(image.width) * scale))
+    let height = max(1, Int(CGFloat(image.height) * scale))
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()
+}
+
+private func recognizeText(in image: CGImage) -> String {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .fast
+    request.usesLanguageCorrection = false
+    let handler = VNImageRequestHandler(cgImage: image, options: [:])
+    do {
+        try handler.perform([request])
+        let lines = (request.results ?? [])
+            .compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return Array(NSOrderedSet(array: lines)).compactMap { $0 as? String }.joined(separator: "\n").prefix(8000).description
+    } catch {
+        print("[OCR] Vision text recognition failed: \(error)")
+        return ""
     }
 }
 

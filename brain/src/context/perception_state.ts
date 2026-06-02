@@ -123,17 +123,18 @@ export function resetPerceptionState(): void {
 
 function sourceCoverage(snapshot: ContextSnapshot): SourceCoverage {
   return {
-    app: !!snapshot.focusedApp,
-    window: !!snapshot.windowTitle,
-    url: !!snapshot.activeUrl,
-    windowText: !!snapshot.windowText,
-    ocr: !!snapshot.screenOcrText,
-    accessibility: !!snapshot.accessibilityText,
-    audio: !!snapshot.audioTranscript,
-    selection: !!snapshot.selectedText,
-    clipboard: !!snapshot.clipboard,
-    openWindows: snapshot.openWindows.length > 0,
-    shell: !!snapshot.shellPlatform || snapshot.shellCapabilities.length > 0,
+    app: !!snapshot.focusedApp && isFresh(snapshot, "app_focus", 20 * 60_000),
+    window: !!snapshot.windowTitle && isFresh(snapshot, "window_title", 20 * 60_000),
+    url: !!snapshot.activeUrl && isFresh(snapshot, "active_url", 20 * 60_000),
+    windowText: !!snapshot.windowText && isFresh(snapshot, "window_text", 3 * 60_000),
+    ocr: !!snapshot.screenOcrText && isFresh(snapshot, "screen_ocr", 3 * 60_000),
+    accessibility: !!snapshot.accessibilityText && isFresh(snapshot, "accessibility_tree", 3 * 60_000),
+    audio: !!snapshot.audioTranscript && isFresh(snapshot, "audio_transcript", 5 * 60_000),
+    selection: !!snapshot.selectedText && isFresh(snapshot, "selected_text", 10 * 60_000),
+    clipboard: !!snapshot.clipboard && isFresh(snapshot, "clipboard", 15 * 60_000),
+    openWindows: snapshot.openWindows.length > 0 && isFresh(snapshot, "open_windows", 20 * 60_000),
+    shell: (!!snapshot.shellPlatform && isFresh(snapshot, "shell_platform", 24 * 60 * 60_000)) ||
+      (snapshot.shellCapabilities.length > 0 && isFresh(snapshot, "shell_capabilities", 24 * 60 * 60_000)),
   }
 }
 
@@ -180,6 +181,8 @@ function inferBlindSpots(coverage: SourceCoverage, snapshot: ContextSnapshot): s
   if (!coverage.windowText && !coverage.ocr && !coverage.accessibility) out.push("no visible text source")
   if (!coverage.accessibility) out.push("no accessibility tree")
   if (!coverage.ocr) out.push("no OCR frame")
+  if (hasStaleVisualText(snapshot)) out.push("visible text is stale")
+  if (visualSourcesDisagree(snapshot)) out.push("visible text sources disagree")
   if (/zoom|teams|meet|call/i.test(`${snapshot.focusedApp} ${snapshot.windowTitle}`) && !coverage.audio) out.push("meeting visible but no transcript")
   if (!coverage.openWindows) out.push("no open-window inventory")
   if (!coverage.shell) out.push("no shell capability report")
@@ -233,6 +236,51 @@ function formatCoverage(coverage: SourceCoverage): string {
 
 function clamp(n: number): number {
   return Math.max(0, Math.min(0.98, n))
+}
+
+function isFresh(snapshot: ContextSnapshot, type: ContextSignal["type"], maxAgeMs: number): boolean {
+  const matching = snapshot.recentSignals.filter((signal) => signal.type === type)
+  if (matching.length === 0) return true
+  const last = matching.reduce((latest, signal) => Math.max(latest, signal.timestamp || 0), 0)
+  return Date.now() - last <= maxAgeMs
+}
+
+function hasStaleVisualText(snapshot: ContextSnapshot): boolean {
+  const visualTypes: ContextSignal["type"][] = ["window_text", "screen_ocr", "accessibility_tree"]
+  return visualTypes.some((type) => {
+    const hasValue =
+      type === "window_text" ? !!snapshot.windowText :
+      type === "screen_ocr" ? !!snapshot.screenOcrText :
+      !!snapshot.accessibilityText
+    return hasValue && !isFresh(snapshot, type, 3 * 60_000)
+  })
+}
+
+function visualSourcesDisagree(snapshot: ContextSnapshot): boolean {
+  const sources = [snapshot.windowText, snapshot.screenOcrText, snapshot.accessibilityText]
+    .map(tokenSet)
+    .filter((set) => set.size >= 8)
+  if (sources.length < 2) return false
+  for (let i = 0; i < sources.length; i++) {
+    for (let j = i + 1; j < sources.length; j++) {
+      if (jaccard(sources[i]!, sources[j]!) < 0.12) return true
+    }
+  }
+  return false
+}
+
+function tokenSet(text: string): Set<string> {
+  return new Set(text.toLowerCase()
+    .replace(/[^a-z0-9\s._-]/g, " ")
+    .split(/\s+/)
+    .filter((token) => token.length >= 3)
+    .slice(0, 300))
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  let overlap = 0
+  for (const token of a) if (b.has(token)) overlap++
+  return overlap / Math.max(1, a.size + b.size - overlap)
 }
 
 function emptyState(): PerceptionState {

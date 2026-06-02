@@ -29,10 +29,22 @@ function jitteredBackoff(attempt: number): number {
 }
 
 function isRetryable(err: unknown): boolean {
+  if (isHardQuotaError(err)) return false
   if (err instanceof OpenAI.RateLimitError) return true
   if (err instanceof OpenAI.InternalServerError) return true
   if (err instanceof OpenAI.APIConnectionError) return true
   return false
+}
+
+function isHardQuotaError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  const msg = err.message.toLowerCase()
+  return msg.includes("monthly_input_token_limit_reached") ||
+    msg.includes("monthly_output_token_limit_reached") ||
+    msg.includes("monthly_model_credit_limit_reached") ||
+    msg.includes("daily_request_limit_reached") ||
+    msg.includes("monthly_voice_char_limit_reached") ||
+    msg.includes("daily_voice_request_limit_reached")
 }
 
 export class OpenAIProvider implements ModelProvider {
@@ -40,8 +52,12 @@ export class OpenAIProvider implements ModelProvider {
   private readonly stripPrefix: string | undefined
   private readonly isOpenAIEndpoint: boolean
 
-  constructor(apiKey: string, baseURL?: string, options: { stripPrefix?: string | undefined } = {}) {
-    this.client = new OpenAI({ apiKey, ...(baseURL ? { baseURL } : {}) })
+  constructor(apiKey: string, baseURL?: string, options: { stripPrefix?: string | undefined; defaultHeaders?: Record<string, string> } = {}) {
+    this.client = new OpenAI({
+      apiKey,
+      ...(baseURL ? { baseURL } : {}),
+      ...(options.defaultHeaders ? { defaultHeaders: options.defaultHeaders } : {}),
+    })
     this.stripPrefix = options.stripPrefix
     this.isOpenAIEndpoint = !baseURL
   }

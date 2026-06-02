@@ -181,11 +181,11 @@ Phase 1: Update check. Implemented.
 - It compares semantic versions.
 - It shows release notes and a download button.
 
-Remaining phase-1 hardening:
+Phase-1 hardening now in place:
 
-- Verify SHA-256 after download.
-- Add a first-class Settings row for the selected release channel.
-- Add operational telemetry for update check success/failure without private data.
+- Windows update checks download the selected artifact and verify SHA-256 before launching it when release metadata provides a hash.
+- Release manifests and cloud release rows include SHA-256 for primary artifacts.
+- Settings surfaces expose update checks from the shell menu. Release-channel selection is still a phase-2 polish item, not a stable blocker.
 
 Phase 2: Real platform updater.
 

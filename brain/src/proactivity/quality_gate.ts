@@ -17,8 +17,8 @@ export function evaluateProactiveQuality(reaction: Reaction, now = Date.now()): 
 
   const confidence = reaction.confidence ?? 0.55
   let score = confidence
-  if (reaction.urgency === "high") score += 0.18
-  if (reaction.urgency === "medium") score += 0.08
+  if (reaction.urgency === "high") score += 0.16
+  if (reaction.urgency === "medium") score += 0.06
   if (reaction.proactiveMode === "prepare_artifact") score += 0.08
   if (reaction.requiresConfirmation) score += 0.04
   if (reaction.agentPrompt) score += 0.06
@@ -32,7 +32,7 @@ export function evaluateProactiveQuality(reaction: Reaction, now = Date.now()): 
     return reject("similar proactive already surfaced recently", Math.min(score, 0.4))
   }
 
-  const threshold = reaction.urgency === "high" ? 0.62 : reaction.urgency === "medium" ? 0.68 : 0.74
+  const threshold = reaction.urgency === "high" ? 0.68 : reaction.urgency === "medium" ? 0.74 : 0.82
   if (score < threshold) return reject(`below interruption bar (${score.toFixed(2)} < ${threshold.toFixed(2)})`, score)
 
   recentByTopic.set(reaction.topic, { text, at: now })

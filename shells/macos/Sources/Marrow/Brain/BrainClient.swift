@@ -12,10 +12,11 @@ public enum BrainEvent {
     case presenceUpdate(mode: String, detail: String, confidence: Double)
     case statusUpdate(text: String)
     case ttsChunk(data: Data)
+    case ttsDone(cancelled: Bool)
     case automationAction([String: Any])
-    case screenshotRequest(requestId: String, withGrid: Bool, gridColumns: Int, gridRows: Int)
+    case screenshotRequest(requestId: String, withGrid: Bool, gridColumns: Int, gridRows: Int, includeOcr: Bool, maxDimension: Int)
     case clarifyQuestion(question: String, choices: [String])
-    case approvalRequest(cmd: String, reason: String)
+    case approvalRequest(cmd: String, reason: String, title: String, summary: String, risk: String, toolName: String, sideEffects: [String], dataInvolved: [String], rollback: String, verification: String, approveLabel: String)
     case error(String)
     case connected
     case disconnected
@@ -32,8 +33,6 @@ public final class BrainClient: NSObject {
     private var reconnectTask: Task<Void, Never>?
     private var isConnected = false
 
-    private let brainURL = URL(string: "ws://localhost:7700")!
-
     override private init() {
         var cont: AsyncStream<BrainEvent>.Continuation!
         events = AsyncStream { cont = $0 }
@@ -43,7 +42,7 @@ public final class BrainClient: NSObject {
 
     public func connect() {
         session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-        socket = session?.webSocketTask(with: brainURL)
+        socket = session?.webSocketTask(with: Self.brainRequest())
         socket?.resume()
         listen()
     }
@@ -125,6 +124,41 @@ public final class BrainClient: NSObject {
         }
     }
 
+    private static func brainRequest() -> URLRequest {
+        let values = readSettings()
+        let api = values["MARROW_CLOUD_API_URL"] ?? "https://marrow-cloud.alameencodes.workers.dev"
+        var components = URLComponents(string: api.trimmingCharacters(in: CharacterSet(charactersIn: "/")))!
+        components.scheme = components.scheme == "http" ? "ws" : "wss"
+        components.path = "/v1/device/stream"
+        let url = components.url!
+        var request = URLRequest(url: url)
+        if url.host != "localhost" && url.host != "127.0.0.1" {
+            if let token = values["MARROW_CLOUD_TOKEN"], !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            if let deviceSecret = values["MARROW_CLOUD_DEVICE_SECRET"], !deviceSecret.isEmpty {
+                request.setValue(deviceSecret, forHTTPHeaderField: "x-marrow-device-secret")
+            }
+        }
+        return request
+    }
+
+    private static func readSettings() -> [String: String] {
+        let envFile = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".marrow", isDirectory: true)
+            .appendingPathComponent(".env")
+        guard let text = try? String(contentsOf: envFile, encoding: .utf8) else { return [:] }
+        var values: [String: String] = [:]
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.hasPrefix("#"), let equal = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<equal]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(line[line.index(after: equal)...]).trimmingCharacters(in: CharacterSet(charactersIn: "\" ").union(.whitespacesAndNewlines))
+            values[key] = value
+        }
+        return values
+    }
+
     private func listen() {
         socket?.receive { [weak self] result in
             guard let self else { return }
@@ -192,6 +226,8 @@ public final class BrainClient: NSObject {
             (payload["data"] as? String)
                 .flatMap { Data(base64Encoded: $0) }
                 .map { .ttsChunk(data: $0) }
+        case "tts_done":
+            .ttsDone(cancelled: payload["cancelled"] as? Bool ?? false)
         case "automation_action":
             .automationAction(payload)
         case "screenshot_request":
@@ -200,7 +236,9 @@ public final class BrainClient: NSObject {
                     requestId: $0,
                     withGrid: payload["withGrid"] as? Bool ?? false,
                     gridColumns: payload["gridColumns"] as? Int ?? payload["columns"] as? Int ?? 64,
-                    gridRows: payload["gridRows"] as? Int ?? payload["rows"] as? Int ?? 36
+                    gridRows: payload["gridRows"] as? Int ?? payload["rows"] as? Int ?? 36,
+                    includeOcr: payload["includeOcr"] as? Bool ?? false,
+                    maxDimension: payload["maxDimension"] as? Int ?? 0
                 )
             }
         case "clarify_question":
@@ -211,7 +249,16 @@ public final class BrainClient: NSObject {
         case "approval_request":
             .approvalRequest(
                 cmd: payload["cmd"] as? String ?? "",
-                reason: payload["reason"] as? String ?? ""
+                reason: payload["reason"] as? String ?? "",
+                title: payload["title"] as? String ?? "Review action",
+                summary: payload["summary"] as? String ?? "",
+                risk: payload["risk"] as? String ?? "medium",
+                toolName: payload["toolName"] as? String ?? "",
+                sideEffects: payload["sideEffects"] as? [String] ?? [],
+                dataInvolved: payload["dataInvolved"] as? [String] ?? [],
+                rollback: payload["rollback"] as? String ?? "",
+                verification: payload["verification"] as? String ?? "",
+                approveLabel: payload["approveLabel"] as? String ?? "Approve"
             )
         case "error":
             (payload["message"] as? String).map { .error($0) }

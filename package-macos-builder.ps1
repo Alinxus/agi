@@ -132,6 +132,23 @@ fi
 '@
 Write-LfFile (Join-Path $stage "Generate-Sparkle-Keys.command") $sparkleKeysCommand
 
+$diagnoseBuiltCommand = @'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+DIAG="$DIR/agi/release-macos/Diagnose-Marrow.command"
+
+if [ ! -x "$DIAG" ]; then
+  echo "No diagnostic command found yet. Build the DMG first:"
+  echo "  ./Build-Marrow-Dev.command"
+  exit 1
+fi
+
+"$DIAG"
+'@
+Write-LfFile (Join-Path $stage "Diagnose-Built-Marrow.command") $diagnoseBuiltCommand
+
 $releaseEnvExample = @'
 # Marrow macOS production release settings.
 # Copy to marrow-macos-release.env, fill values, then run Build-Marrow-Production.command.
@@ -194,10 +211,15 @@ Build the DMG
 2. Open Terminal in the unzipped Marrow-macos-builder folder.
 3. For a local/dev DMG, run:
 
-     chmod +x Build-Marrow-Dev.command agi/package-macos.sh
+     chmod +x Build-Marrow-Dev.command Diagnose-Built-Marrow.command agi/package-macos.sh
      ./Build-Marrow-Dev.command
 
-4. When it finishes, upload/share:
+4. The default build targets both Intel and Apple Silicon. To force a local-only
+   build for the current Mac, run:
+
+     MARROW_MACOS_ARCHES=host ./Build-Marrow-Dev.command
+
+5. When it finishes, upload/share:
 
      agi/release-macos/Marrow-macos.dmg
 
@@ -205,6 +227,7 @@ Build the DMG
 
      agi/release-macos/Marrow-macos.zip
      agi/release-macos/Marrow.app
+     agi/release-macos/Diagnose-Marrow.command
 
 Production Sparkle release
 --------------------------
@@ -239,12 +262,17 @@ Install/test locally
    - Accessibility
    - Screen Recording
    - Microphone
-5. Open Settings from the Marrow menu-bar icon and add provider keys.
+5. Open Settings from the Marrow menu-bar icon and sign in to Marrow Cloud.
+   New accounts must verify email before hosted models and voice turn on.
 
-Settings users should add
--------------------------
+Optional custom provider settings
+---------------------------------
 
-Required: at least one model provider key:
+Normal users should not need API keys. Marrow Cloud provides hosted models and
+voice after sign-in.
+
+Only add custom keys if you specifically want to test bring-your-own-provider
+mode:
 
 - OPENAI_API_KEY
 - ANTHROPIC_API_KEY
@@ -273,7 +301,7 @@ Important security note
 -----------------------
 
 Do not put your own .env/API keys in this builder zip before sharing it. The
-builder intentionally excludes .env files. Users configure their own secrets at:
+builder intentionally excludes .env files. Custom user secrets, if needed, live at:
 
   ~/.marrow/.env
 
@@ -285,6 +313,15 @@ Troubleshooting
     cd agi/brain && npm ci
 - If the app opens but the brain is offline, check:
     ~/.marrow/macos.log
+    ~/.marrow/brain-macos.log
+- Or run:
+    chmod +x Diagnose-Built-Marrow.command
+    ./Diagnose-Built-Marrow.command
+- If the app does absolutely nothing on another Mac, ask them to run:
+    file /Applications/Marrow.app/Contents/MacOS/Marrow
+    file /Applications/Marrow.app/Contents/Resources/brain/node/darwin-x64/node
+    file /Applications/Marrow.app/Contents/Resources/brain/node/darwin-arm64/node
+  The first file should include both x86_64 and arm64 for a universal build.
 - If screen understanding/clicking fails, grant Screen Recording and Accessibility,
   then quit and reopen Marrow.
 '@

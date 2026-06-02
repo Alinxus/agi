@@ -48,12 +48,22 @@ function frame(partial: Partial<IntentFrame>): IntentFrame {
 }
 
 function result(partial: Partial<AgentResult>): AgentResult {
-  return {
+  const merged = {
     finalText: "Done and verified.",
     steps: 3,
     history: [],
     toolsUsed: ["stage_artifact"],
+    toolEvidence: [],
     ...partial,
+  }
+  return {
+    finalText: merged.finalText,
+    steps: merged.steps,
+    history: merged.history,
+    toolsUsed: merged.toolsUsed,
+    toolEvidence: merged.toolEvidence ?? [],
+    ...(merged.aborted !== undefined ? { aborted: merged.aborted } : {}),
+    ...(merged.hitLimit !== undefined ? { hitLimit: merged.hitLimit } : {}),
   }
 }
 

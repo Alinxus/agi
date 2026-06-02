@@ -22,7 +22,7 @@ Initial choices
 - First hosted voice provider: Deepgram
 - Firebase project id: `marrow-8d91e`
 - Pricing seed:
-  - free: BYOK/local only
+  - free: hosted starter
   - starter: $19/mo
   - pro: $49/mo
   - team: $99/mo
@@ -148,14 +148,35 @@ used for sign-in.
 Free plan behavior
 ------------------
 
-Free users are active by default after sign-in. The free plan is intentionally
-BYOK/local-only:
+Free users are active by default after sign-in. The free plan includes a small
+hosted starter allowance so a normal MSI install can work without user-provided
+provider keys:
 
-- hosted model proxy: disabled
+- hosted model proxy: enabled
+- hosted voice proxy: enabled
 - device/session/account APIs: enabled
 - `/v1/plans`, `/v1/me`, `/v1/entitlements`, `/v1/usage`: enabled
 
-Paid Whop entitlements enable hosted model proxying.
+Seeded hosted limits:
+
+| Plan | Hosted | Model credit | Input tokens/mo | Output tokens/mo | Model req/day | Voice chars/mo | Voice req/day |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| free | yes | 300 cents | 2,000,000 | 250,000 | 100 | 25,000 | 60 |
+| starter | yes | 1,200 cents | 2,000,000 | 300,000 | 500 | 250,000 | 500 |
+| pro | yes | 3,500 cents | 10,000,000 | 1,500,000 | 2,000 | 1,000,000 | 2,000 |
+| team | yes | 8,000 cents | 25,000,000 | 4,000,000 | 8,000 | 3,000,000 | 8,000 |
+
+Paid Whop entitlements raise the hosted limits.
+
+Hosted model tiers:
+
+- Free users are routed to `gpt-4o-mini` by default. The free tier may also use
+  `gpt-4o` for hosted calls when explicitly requested.
+- Paid users are routed to `gpt-5.4` for hosted Marrow Cloud calls.
+- The Worker returns `hosted_model_tier`, `hosted_model_default`, and
+  `hosted_model_allowed` from `/v1/entitlements`, and adds
+  `x-marrow-hosted-model` / `x-marrow-hosted-model-tier` headers on hosted model
+  proxy responses.
 
 Rate limiting
 -------------
@@ -165,6 +186,7 @@ Current limits are enforced in Worker/D1:
 - `POST /v1/device/start`: 10 per IP per hour.
 - Hosted model proxy: daily request caps by plan.
 - Hosted model proxy: monthly input token, output token, and credit caps by plan.
+- Hosted voice proxy: daily voice request and monthly TTS character caps by plan.
 - Usage is recorded in `usage_events`.
 
 Later, we can add Cloudflare edge Rate Limiting bindings/WAF rules in front of

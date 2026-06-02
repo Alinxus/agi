@@ -43,6 +43,7 @@ export interface ContextSnapshot {
   selectedText: string
   clipboard: string
   activeUrl: string
+  activeFile?: string
   openWindows: string[]
   screenResolution: string
   windowText: string
@@ -57,6 +58,10 @@ export interface ContextSnapshot {
   lastActive: number
 }
 
+export interface ContextFormatOptions {
+  detail?: "light" | "full"
+}
+
 const BUFFER_SIZE = 200
 const signals: ContextSignal[] = []
 let lastScreenActivityWrite = 0
@@ -67,6 +72,7 @@ let snapshot: ContextSnapshot = {
   selectedText: "",
   clipboard: "",
   activeUrl: "",
+  activeFile: "",
   openWindows: [],
   screenResolution: "",
   windowText: "",
@@ -80,10 +86,12 @@ let snapshot: ContextSnapshot = {
   idleSince: null,
   lastActive: Date.now(),
 }
+const signalTimes = new Map<ContextSignal["type"], number>()
 
 export function pushSignal(signal: ContextSignal): void {
   signals.push(signal)
   if (signals.length > BUFFER_SIZE) signals.shift()
+  signalTimes.set(signal.type, signal.timestamp)
 
   switch (signal.type) {
     case "app_focus":
@@ -103,6 +111,9 @@ export function pushSignal(signal: ContextSignal): void {
       break
     case "active_url":
       snapshot.activeUrl = signal.value
+      break
+    case "active_file":
+      snapshot.activeFile = signal.value
       break
     case "open_windows":
       try {
@@ -166,14 +177,16 @@ export function getRecentSignals(n = 20): ContextSignal[] {
   return signals.slice(-n)
 }
 
-export function formatContextForPrompt(): string {
+export function formatContextForPrompt(options: ContextFormatOptions = {}): string {
   const s = snapshot
   const lines: string[] = []
+  const full = (options.detail ?? "full") === "full"
 
   // Primary context — always show if available
-  if (s.focusedApp) lines.push(`Active app: ${s.focusedApp}`)
-  if (s.windowTitle && s.windowTitle !== s.focusedApp) lines.push(`Window: ${s.windowTitle}`)
-  if (s.activeUrl) lines.push(`URL: ${s.activeUrl}`)
+  if (s.focusedApp) lines.push(`Active app: ${s.focusedApp}${ageSuffix("app_focus")}`)
+  if (s.windowTitle && s.windowTitle !== s.focusedApp) lines.push(`Window: ${s.windowTitle}${ageSuffix("window_title")}`)
+  if (s.activeUrl) lines.push(`URL: ${s.activeUrl}${ageSuffix("active_url")}`)
+  if (s.activeFile) lines.push(`Active file: ${s.activeFile}${ageSuffix("active_file")}`)
   if (s.screenResolution) lines.push(`Screen: ${s.screenResolution}`)
   if (s.shellPlatform) lines.push(`Shell platform: ${s.shellPlatform}`)
   if (s.uiSurface) lines.push(`Shell UI: ${s.uiSurface}`)
@@ -182,25 +195,37 @@ export function formatContextForPrompt(): string {
   }
 
   // User content — only show if non-empty and distinct
-  if (s.selectedText) {
-    lines.push(`Selected text: "${s.selectedText.slice(0, 400)}"`)
+  if (s.selectedText && isSignalFresh("selected_text", 10 * 60_000)) {
+    lines.push(`Selected text${ageSuffix("selected_text")}: "${s.selectedText.slice(0, 400)}"`)
   }
-  if (s.clipboard && s.clipboard !== s.selectedText && s.clipboard.trim()) {
-    lines.push(`Clipboard: "${s.clipboard.slice(0, 200)}"`)
+  if (s.clipboard && s.clipboard !== s.selectedText && s.clipboard.trim() && isSignalFresh("clipboard", 15 * 60_000)) {
+    lines.push(`Clipboard${ageSuffix("clipboard")}: "${s.clipboard.slice(0, 200)}"`)
+  }
+
+  if (!full) {
+    return lines.length > 0
+      ? `[Ambient context - subordinate to the user's message]\n${lines.join("\n")}`
+      : ""
   }
 
   // Window text — what's visible on screen right now
-  if (s.windowText) {
-    lines.push(`Window text (visible content):\n${s.windowText.slice(0, 2000)}`)
+  if (s.windowText && isSignalFresh("window_text", 3 * 60_000)) {
+    lines.push(`Window text (visible content)${ageSuffix("window_text")}:\n${s.windowText.slice(0, 2000)}`)
+  } else if (s.windowText) {
+    lines.push(`Window text: stale; refresh screen/accessibility before relying on it`)
   }
-  if (s.screenOcrText && s.screenOcrText !== s.windowText) {
-    lines.push(`OCR text:\n${s.screenOcrText.slice(0, 1200)}`)
+  if (s.screenOcrText && s.screenOcrText !== s.windowText && isSignalFresh("screen_ocr", 3 * 60_000)) {
+    lines.push(`OCR text${ageSuffix("screen_ocr")}:\n${s.screenOcrText.slice(0, 1200)}`)
+  } else if (s.screenOcrText && s.screenOcrText !== s.windowText) {
+    lines.push(`OCR text: stale; take a fresh screenshot before relying on it`)
   }
-  if (s.accessibilityText && s.accessibilityText !== s.windowText) {
-    lines.push(`Accessibility text:\n${s.accessibilityText.slice(0, 1200)}`)
+  if (s.accessibilityText && s.accessibilityText !== s.windowText && isSignalFresh("accessibility_tree", 3 * 60_000)) {
+    lines.push(`Accessibility text${ageSuffix("accessibility_tree")}:\n${s.accessibilityText.slice(0, 1200)}`)
+  } else if (s.accessibilityText && s.accessibilityText !== s.windowText) {
+    lines.push(`Accessibility text: stale; refresh before relying on it`)
   }
-  if (s.audioTranscript) {
-    lines.push(`Recent audio transcript:\n${s.audioTranscript.slice(-1200)}`)
+  if (s.audioTranscript && isSignalFresh("audio_transcript", 5 * 60_000)) {
+    lines.push(`Recent audio transcript${ageSuffix("audio_transcript")}:\n${s.audioTranscript.slice(-1200)}`)
   }
 
   const scene = getSceneModelContext()
@@ -220,7 +245,28 @@ export function formatContextForPrompt(): string {
     if (idleMin >= 1) lines.push(`User idle: ${idleMin} minute(s)`)
   }
 
-  return lines.length > 0 ? `[Current context]\n${lines.join("\n")}` : ""
+  return lines.length > 0
+    ? `[Ambient context - subordinate to the user's latest message; use only when directly relevant]\n${lines.join("\n")}`
+    : ""
+}
+
+function ageSuffix(type: ContextSignal["type"]): string {
+  const ts = signalTimes.get(type)
+  if (!ts) return ""
+  const ageMs = Date.now() - ts
+  if (ageMs < 0 || ageMs < 15_000) return ""
+  const ageSec = Math.round(ageMs / 1000)
+  if (ageSec < 90) return ` (${ageSec}s old)`
+  const ageMin = Math.round(ageSec / 60)
+  if (ageMin < 90) return ` (${ageMin}m old)`
+  const ageHr = Math.round(ageMin / 60)
+  return ` (${ageHr}h old)`
+}
+
+function isSignalFresh(type: ContextSignal["type"], maxAgeMs: number): boolean {
+  const ts = signalTimes.get(type)
+  if (!ts) return true
+  return Date.now() - ts <= maxAgeMs
 }
 
 function parseCapabilities(value: string): string[] {

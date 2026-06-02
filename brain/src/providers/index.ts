@@ -3,9 +3,20 @@ import { AnthropicProvider } from "./anthropic.js"
 import { OpenAIProvider } from "./openai.js"
 import { config } from "../config.js"
 
+const HOSTED_UNAVAILABLE_COOLDOWN_MS = 15 * 60_000
+let hostedUnavailableUntil = 0
+let hostedUnavailableReason = ""
+let hostedAccessCheck: Promise<void> | null = null
+
 // Provider prefixes are Marrow routing hints; stripped prefixes are not sent upstream.
-const COMPAT_ROUTES: Array<{ prefix: string; baseURL: string; key: () => string; stripPrefix?: string }> = [
-  { prefix: "marrow/",      baseURL: `${config.marrowCloudApiUrl.replace(/\/$/, "")}/v1/proxy/openai`, key: () => config.marrowCloudToken, stripPrefix: "marrow/" },
+const COMPAT_ROUTES: Array<{ prefix: string; baseURL: string; key: () => string; stripPrefix?: string; headers?: () => Record<string, string> }> = [
+  {
+    prefix: "marrow/",
+    baseURL: `${config.marrowCloudApiUrl.replace(/\/$/, "")}/v1/proxy/openai`,
+    key: () => config.marrowCloudToken,
+    stripPrefix: "marrow/",
+    headers: marrowCloudHeaders,
+  },
   { prefix: "gemini-",      baseURL: "https://generative-language.googleapis.com/v1beta/openai/", key: () => config.geminiApiKey },
   { prefix: "google/",      baseURL: "https://generative-language.googleapis.com/v1beta/openai/", key: () => config.geminiApiKey, stripPrefix: "google/" },
   { prefix: "deepseek-",    baseURL: "https://api.deepseek.com/v1",                               key: () => config.deepseekApiKey },
@@ -25,34 +36,6 @@ export type ProviderChunk =
   | { type: "tool_call"; id: string; name: string; input: Record<string, unknown> }
   | { type: "stop"; stopReason: string }
 
-class FallbackProvider implements ModelProvider {
-  constructor(private readonly providers: ModelProvider[]) {}
-
-  async *chat(messages: Message[], opts: ChatOptions): AsyncGenerator<ProviderChunk> {
-    let lastErr: unknown
-    for (let i = 0; i < this.providers.length; i++) {
-      const provider = this.providers[i]
-      if (!provider) continue
-      let started = false
-      try {
-        for await (const chunk of provider.chat(messages, opts)) {
-          started = true
-          yield chunk
-        }
-        return
-      } catch (err) {
-        lastErr = err
-        if (!started && i < this.providers.length - 1 && isFallbackError(err)) {
-          console.warn(`[provider] Falling back to next provider (${(err as Error).message})`)
-          continue
-        }
-        throw err
-      }
-    }
-    throw lastErr
-  }
-}
-
 class ModelOverrideProvider implements ModelProvider {
   constructor(private readonly provider: ModelProvider, private readonly model: string) {}
 
@@ -69,72 +52,140 @@ class MissingProvider implements ModelProvider {
   }
 }
 
-function isFallbackError(err: unknown): boolean {
+export function isHostedModelUnavailable(err: unknown): boolean {
   if (!(err instanceof Error)) return false
   const msg = err.message.toLowerCase()
-  return (
-    msg.includes("connection") ||
-    msg.includes("network") ||
-    msg.includes("timeout") ||
-    msg.includes("fetch failed") ||
-    msg.includes("econnrefused") ||
-    msg.includes("enotfound") ||
-    msg.includes("rate limit") ||
-    msg.includes("429") ||
-    msg.includes("402") ||
-    msg.includes("500") ||
-    msg.includes("502") ||
-    msg.includes("503") ||
-    msg.includes("504") ||
-    msg.includes("quota") ||
-    msg.includes("overloaded") ||
-    msg.includes("529")
-  )
+  return msg.includes("hosted_model_not_enabled") || msg.includes("hosted_provider_not_enabled")
+}
+
+export function noteHostedModelUnavailable(err: unknown): boolean {
+  if (!isHostedModelUnavailable(err)) return false
+  hostedUnavailableUntil = Date.now() + HOSTED_UNAVAILABLE_COOLDOWN_MS
+  hostedUnavailableReason = err instanceof Error ? err.message : "hosted model unavailable"
+  return true
+}
+
+export function clearHostedModelUnavailable(): void {
+  hostedUnavailableUntil = 0
+  hostedUnavailableReason = ""
+}
+
+export function hostedModelUnavailableMessage(): string {
+  return hostedUnavailableReason || "Marrow Cloud hosted AI is not enabled for this account yet."
+}
+
+export function isHostedModelTemporarilyUnavailable(): boolean {
+  return Date.now() < hostedUnavailableUntil
+}
+
+export async function refreshMarrowCloudAccess(): Promise<void> {
+  if (!hasMarrowCloudDeviceSession()) {
+    if (config.marrowCloudToken) {
+      console.warn("[provider] Marrow Cloud token is missing its device secret; refresh sign-in from Settings.")
+    }
+    return
+  }
+  if (hostedAccessCheck) return hostedAccessCheck
+  hostedAccessCheck = (async () => {
+    const url = `${config.marrowCloudApiUrl.replace(/\/$/, "")}/v1/entitlements`
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${config.marrowCloudToken}` },
+      })
+      if (!res.ok) {
+        if (res.status === 402) {
+          noteHostedModelUnavailable(new Error(`Marrow Cloud entitlement ${res.status}`))
+        }
+        return
+      }
+      const entitlement = await res.json() as Record<string, unknown>
+      const hasHostedAccess = Boolean(entitlement["hosted_model_access"] ?? entitlement["hosted_model_enabled"])
+      if (hasHostedAccess && entitlement["status"] === "active") {
+        clearHostedModelUnavailable()
+      } else {
+        noteHostedModelUnavailable(new Error("hosted_model_not_enabled"))
+      }
+    } catch (err) {
+      console.warn(`[provider] Could not verify Marrow Cloud entitlement: ${(err as Error).message}`)
+    } finally {
+      hostedAccessCheck = null
+    }
+  })()
+  return hostedAccessCheck
+}
+
+export function hasUsableProviderForModel(model: string): boolean {
+  if (model.startsWith("marrow/")) {
+    return hasMarrowCloudDeviceSession() && !isHostedModelTemporarilyUnavailable()
+  }
+  if (model.startsWith("ollama/")) return config.ollamaEnabled
+  if (model.startsWith("claude")) return !!config.anthropicApiKey
+  for (const route of COMPAT_ROUTES) {
+    if (!model.startsWith(route.prefix)) continue
+    if (route.prefix === "ollama/") return config.ollamaEnabled
+    return !!route.key()
+  }
+  return !!config.openaiApiKey || hasFallbackProvider()
 }
 
 export function getProvider(model: string): ModelProvider {
   if (model.startsWith("claude")) {
     if (!config.anthropicApiKey) {
-      return firstAvailableProvider() ?? new MissingProvider("ANTHROPIC_API_KEY is not set and no fallback model provider is configured.")
+      return new MissingProvider("ANTHROPIC_API_KEY is not configured for the selected Claude model.")
     }
     const primary = new AnthropicProvider(config.anthropicApiKey)
-    if (config.openaiApiKey) return new FallbackProvider([primary, new OpenAIProvider(config.openaiApiKey)])
     return primary
   }
 
   for (const route of COMPAT_ROUTES) {
     if (!model.startsWith(route.prefix)) continue
-    const apiKey = route.key()
-    if (apiKey === "ollama") return new OpenAIProvider("ollama", route.baseURL, { stripPrefix: route.stripPrefix })
-    if (!apiKey) return firstAvailableProvider() ?? new MissingProvider(`No API key configured for model route "${route.prefix}".`)
-    const primary = new OpenAIProvider(apiKey, route.baseURL, { stripPrefix: route.stripPrefix })
-    if (route.prefix === "marrow/") {
-      const fallback = firstAvailableProvider({ skipMarrow: true })
-      return fallback ? new FallbackProvider([primary, fallback]) : primary
+    if (route.prefix === "marrow/" && !hasMarrowCloudDeviceSession()) {
+      return new MissingProvider("Marrow Cloud needs a refreshed device-bound sign-in. Open Settings and click Refresh sign-in.")
     }
+    const apiKey = route.key()
+    if (apiKey === "ollama") {
+      if (!config.ollamaEnabled) return new MissingProvider("Local Ollama is not configured. Sign in to Marrow Cloud or choose a configured provider in Settings.")
+      return new OpenAIProvider("ollama", route.baseURL, { stripPrefix: route.stripPrefix })
+    }
+    if (!apiKey) return new MissingProvider(`No provider is configured for the selected "${route.prefix}" model route.`)
+    if (route.prefix === "marrow/" && isHostedModelTemporarilyUnavailable()) {
+      return new MissingProvider(
+        "Marrow Cloud is signed in, but hosted AI is not enabled for this account yet. Marrow will stay quiet in the background until Cloud is enabled."
+      )
+    }
+    const primary = new OpenAIProvider(apiKey, route.baseURL, {
+      stripPrefix: route.stripPrefix,
+      ...(route.headers ? { defaultHeaders: route.headers() } : {}),
+    })
     return primary
   }
 
   if (!config.openaiApiKey) {
     return firstAvailableProvider() ?? new MissingProvider(
-      "No model provider configured. Sign in to Marrow Cloud, set MARROW_CLOUD_TOKEN, set OPENAI_API_KEY/ANTHROPIC_API_KEY/OPENROUTER_API_KEY/GEMINI_API_KEY/GROQ_API_KEY/DEEPSEEK_API_KEY/MISTRAL_API_KEY, or use an ollama/* model."
+      "No model provider is available. Sign in to Marrow Cloud from Settings, add a provider in Settings, or choose a configured local Ollama model."
     )
   }
 
   const primary = new OpenAIProvider(config.openaiApiKey)
-  if (config.anthropicApiKey) return new FallbackProvider([primary, new AnthropicProvider(config.anthropicApiKey)])
   return primary
 }
 
 function firstAvailableProvider(options: { skipMarrow?: boolean } = {}): ModelProvider | null {
-  if (!options.skipMarrow && config.marrowCloudToken) {
+  if (!options.skipMarrow && hasMarrowCloudDeviceSession() && !isHostedModelTemporarilyUnavailable()) {
     return new ModelOverrideProvider(
-      new OpenAIProvider(config.marrowCloudToken, `${config.marrowCloudApiUrl.replace(/\/$/, "")}/v1/proxy/openai`),
+      new OpenAIProvider(
+        config.marrowCloudToken,
+        `${config.marrowCloudApiUrl.replace(/\/$/, "")}/v1/proxy/openai`,
+        { defaultHeaders: marrowCloudHeaders() }
+      ),
       "gpt-4o-mini"
     )
   }
   if (config.anthropicApiKey) {
     return new ModelOverrideProvider(new AnthropicProvider(config.anthropicApiKey), "claude-sonnet-4-20250514")
+  }
+  if (config.openaiApiKey) {
+    return new ModelOverrideProvider(new OpenAIProvider(config.openaiApiKey), "gpt-4o-mini")
   }
   if (config.openrouterApiKey) {
     return new ModelOverrideProvider(
@@ -166,8 +217,22 @@ function firstAvailableProvider(options: { skipMarrow?: boolean } = {}): ModelPr
       "mistral-small-latest"
     )
   }
-  if (config.ollamaBaseUrl) {
+  if (config.ollamaEnabled && config.ollamaBaseUrl) {
     return new ModelOverrideProvider(new OpenAIProvider("ollama", config.ollamaBaseUrl), "llama3.1")
   }
   return null
+}
+
+function hasFallbackProvider(options: { skipMarrow?: boolean } = {}): boolean {
+  return !!firstAvailableProvider(options)
+}
+
+function marrowCloudHeaders(): Record<string, string> {
+  return config.marrowCloudDeviceSecret
+    ? { "x-marrow-device-secret": config.marrowCloudDeviceSecret }
+    : {}
+}
+
+function hasMarrowCloudDeviceSession(): boolean {
+  return !!(config.marrowCloudToken && config.marrowCloudDeviceSecret)
 }

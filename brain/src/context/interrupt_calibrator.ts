@@ -16,8 +16,8 @@ interface SurfaceRecord {
 }
 
 const DATA_PATH = path.join(os.homedir(), ".marrow", "interrupt_calibration.jsonl")
-const THRESHOLD = 0.25  // suppress if response rate below 25% in similar context
-const MIN_SAMPLES = 4   // need at least this many samples before suppressing
+const THRESHOLD = 0.45  // suppress if response rate below 45% in similar context
+const MIN_SAMPLES = 3   // learn faster; noisy proactivity is expensive trust-wise
 
 let _records: SurfaceRecord[] = []
 let _loaded = false
@@ -49,7 +49,7 @@ export async function recordSurface(topic: string, app: string): Promise<string>
 }
 
 // Record that the user responded to a proactive surface
-export async function recordResponse(topic: string): Promise<void> {
+export async function recordResponse(topic: string, usefulnessScore = 1): Promise<void> {
   await load()
   // Mark most recent matching unresponded record
   for (let i = _records.length - 1; i >= 0; i--) {
@@ -61,7 +61,7 @@ export async function recordResponse(topic: string): Promise<void> {
       break
     }
   }
-  recordInterruptResponse(topic)
+  recordInterruptResponse(topic, usefulnessScore)
 }
 
 // Should we surface a proactive reaction right now?

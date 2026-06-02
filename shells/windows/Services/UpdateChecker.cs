@@ -1,8 +1,10 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
@@ -58,7 +60,8 @@ public static class UpdateChecker
             var result = Show(owner, message, "Marrow Update Available", MessageBoxButton.YesNo, MessageBoxImage.Information);
             if (result == MessageBoxResult.Yes && !string.IsNullOrWhiteSpace(artifactUrl))
             {
-                Process.Start(new ProcessStartInfo { FileName = artifactUrl, UseShellExecute = true });
+                var verifiedPath = await DownloadAndVerifyAsync(artifactUrl, sha);
+                Process.Start(new ProcessStartInfo { FileName = verifiedPath, UseShellExecute = true });
             }
         }
         catch (Exception ex)
@@ -95,6 +98,23 @@ public static class UpdateChecker
         if (string.IsNullOrWhiteSpace(artifactUrl)) return "";
         if (Uri.TryCreate(artifactUrl, UriKind.Absolute, out _)) return artifactUrl;
         return $"{apiBase.TrimEnd('/')}/{artifactUrl.TrimStart('/')}";
+    }
+
+    private static async Task<string> DownloadAndVerifyAsync(string artifactUrl, string expectedSha256)
+    {
+        var uri = new Uri(artifactUrl);
+        var name = Path.GetFileName(uri.LocalPath);
+        if (string.IsNullOrWhiteSpace(name)) name = "Marrow-update.exe";
+        var target = Path.Combine(Path.GetTempPath(), name);
+        var data = await Http.GetByteArrayAsync(uri);
+        if (!string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            var actual = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+            if (!string.Equals(actual, expectedSha256.Trim().ToLowerInvariant(), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Downloaded update failed SHA-256 verification. Expected {expectedSha256}, got {actual}.");
+        }
+        await File.WriteAllBytesAsync(target, data);
+        return target;
     }
 
     private static string GetString(JsonElement element, string property)

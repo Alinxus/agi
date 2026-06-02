@@ -25,6 +25,11 @@ NOTARY_PROFILE="${MARROW_NOTARY_PROFILE:-}"
 APPLE_ID="${MARROW_APPLE_ID:-}"
 APPLE_TEAM_ID="${MARROW_APPLE_TEAM_ID:-}"
 APPLE_PASSWORD="${MARROW_APP_SPECIFIC_PASSWORD:-}"
+MACOS_ARCHES="${MARROW_MACOS_ARCHES:-universal}"
+NODE_VERSION="${MARROW_NODE_VERSION:-}"
+NODE_DOWNLOAD="${MARROW_BUNDLE_NODE_DOWNLOAD:-1}"
+ALLOW_HOST_FALLBACK="${MARROW_MACOS_ALLOW_HOST_FALLBACK:-0}"
+BUNDLE_LOCAL_BRAIN="${MARROW_PACKAGE_LOCAL_BRAIN:-0}"
 
 need() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -44,6 +49,8 @@ need swift
 need zip
 need hdiutil
 need codesign
+need curl
+need tar
 if [ "$CHANNEL" != "dev" ] || [ "$NOTARIZE" = "1" ]; then
   need xcrun
 fi
@@ -106,6 +113,75 @@ SPARKLE_APPCAST="$OUT/appcast.xml"
 rm -rf "$APP" "$ZIP" "$SPARKLE_ZIP" "$DMG" "$DMG_ROOT"
 mkdir -p "$MACOS" "$FRAMEWORKS" "$RES/brain" "$OUT"
 
+host_arch() {
+  case "$(uname -m)" in
+    arm64) echo "arm64" ;;
+    x86_64) echo "x64" ;;
+    *) uname -m ;;
+  esac
+}
+
+swift_build_output() {
+  find "$SHELL/.build" -type f -name Marrow -perm -111 2>/dev/null \
+    | grep -E '/(release|Release)/Marrow$' \
+    | head -n 1
+}
+
+node_pkg_arches() {
+  case "$MACOS_ARCHES" in
+    universal) echo "x64 arm64" ;;
+    x64|darwin-x64|intel|x86_64) echo "x64" ;;
+    arm64|darwin-arm64|apple-silicon) echo "arm64" ;;
+    host) host_arch ;;
+    *) echo "$MACOS_ARCHES" | tr ',' ' ' ;;
+  esac
+}
+
+bundle_node_arch() {
+  local arch="$1"
+  local target="$RES/brain/node/darwin-$arch"
+  mkdir -p "$target"
+  if [ "$NODE_DOWNLOAD" = "1" ]; then
+    local tarball="$OUT/node-v$NODE_VERSION-darwin-$arch.tar.gz"
+    local url="https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-darwin-$arch.tar.gz"
+    echo "    downloading Node $NODE_VERSION for darwin-$arch"
+    curl -fsSL "$url" -o "$tarball"
+    tar -xzf "$tarball" -C "$OUT"
+    cp "$OUT/node-v$NODE_VERSION-darwin-$arch/bin/node" "$target/node"
+    rm -rf "$OUT/node-v$NODE_VERSION-darwin-$arch" "$tarball"
+  else
+    if [ "$(host_arch)" != "$arch" ]; then
+      echo "MARROW_BUNDLE_NODE_DOWNLOAD=0 can only bundle host arch ($(host_arch)); missing darwin-$arch Node." >&2
+      exit 1
+    fi
+    cp "$(command -v node)" "$target/node"
+  fi
+  chmod +x "$target/node"
+}
+
+copy_brain_payload() {
+  local target="$1"
+  rm -rf "$target"
+  mkdir -p "$target"
+  cp -R "$BRAIN/dist" "$target/dist"
+  cp -R "$BRAIN/skills" "$target/skills"
+  mkdir -p "$target/dist/brain"
+  cp -R "$BRAIN/skills" "$target/dist/brain/skills"
+  cp "$BRAIN/package.json" "$target/package.json"
+  cp "$BRAIN/package-lock.json" "$target/package-lock.json"
+  [ -f "$BRAIN/.env.example" ] && cp "$BRAIN/.env.example" "$target/.env.example"
+  [ -f "$ROOT/browser_sidecar.py" ] && cp "$ROOT/browser_sidecar.py" "$target/dist/browser_sidecar.py"
+}
+
+install_brain_deps_for_arch() {
+  local target="$1"
+  local arch="$2"
+  echo "    installing production deps for darwin-$arch"
+  pushd "$target" >/dev/null
+  npm install --omit=dev --os=darwin --cpu="$arch"
+  popd >/dev/null
+}
+
 notary_submit() {
   local target="$1"
   if [ "$NOTARIZE" != "1" ]; then
@@ -130,28 +206,54 @@ staple_target() {
   xcrun stapler staple "$target"
 }
 
-echo "==> Building brain"
-pushd "$BRAIN" >/dev/null
-if [ -f package-lock.json ]; then
-  npm ci
+if [ "$BUNDLE_LOCAL_BRAIN" = "1" ]; then
+  echo "==> Building local brain fallback"
+  pushd "$BRAIN" >/dev/null
+  if [ -f package-lock.json ]; then
+    npm ci
+  else
+    npm install
+  fi
+  npm run build
+  popd >/dev/null
 else
-  npm install
+  echo "==> Cloud-only package: skipping local Node brain bundle"
 fi
-npm run build
-popd >/dev/null
 
 echo "==> Building macOS shell"
 pushd "$SHELL" >/dev/null
-swift build -c release
+if [ "$MACOS_ARCHES" = "universal" ]; then
+  if swift build -c release --arch arm64 --arch x86_64; then
+    :
+  else
+    if [ "$ALLOW_HOST_FALLBACK" = "1" ]; then
+      echo "Universal Swift build failed; falling back to host architecture." >&2
+      swift build -c release
+    else
+      echo "Universal Swift build failed. Install full Xcode/CLT or set MARROW_MACOS_ARCHES=host for local-only dev builds." >&2
+      exit 1
+    fi
+  fi
+else
+  case "$MACOS_ARCHES" in
+    x64|darwin-x64|intel|x86_64) swift build -c release --arch x86_64 ;;
+    arm64|darwin-arm64|apple-silicon) swift build -c release --arch arm64 ;;
+    host) swift build -c release ;;
+    *) swift build -c release ;;
+  esac
+fi
 popd >/dev/null
 
-BIN="$SHELL/.build/release/Marrow"
+BIN="$(swift_build_output)"
 if [ ! -x "$BIN" ]; then
-  echo "Missing Swift build output: $BIN" >&2
+  echo "Missing Swift build output under $SHELL/.build" >&2
   exit 1
 fi
 cp "$BIN" "$MACOS/Marrow"
 chmod +x "$MACOS/Marrow"
+if command -v lipo >/dev/null 2>&1; then
+  echo "    app executable archs: $(lipo -archs "$MACOS/Marrow" 2>/dev/null || true)"
+fi
 
 SPARKLE_FRAMEWORK="$(find "$SHELL/.build" -type d -name Sparkle.framework 2>/dev/null | head -n 1 || true)"
 if [ -z "$SPARKLE_FRAMEWORK" ]; then
@@ -184,27 +286,42 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> Staging local brain"
-cp -R "$BRAIN/dist" "$RES/brain/dist"
-cp -R "$BRAIN/skills" "$RES/brain/skills"
-mkdir -p "$RES/brain/dist/brain"
-cp -R "$BRAIN/skills" "$RES/brain/dist/brain/skills"
-cp "$BRAIN/package.json" "$RES/brain/package.json"
-cp "$BRAIN/package-lock.json" "$RES/brain/package-lock.json"
-[ -f "$BRAIN/.env.example" ] && cp "$BRAIN/.env.example" "$RES/brain/.env.example"
-[ -f "$ROOT/browser_sidecar.py" ] && cp "$ROOT/browser_sidecar.py" "$RES/brain/dist/browser_sidecar.py"
 [ -f "$ROOT/THIRD_PARTY_NOTICES.md" ] && cp "$ROOT/THIRD_PARTY_NOTICES.md" "$RES/THIRD_PARTY_NOTICES.md"
+if [ "$BUNDLE_LOCAL_BRAIN" = "1" ]; then
+  echo "==> Staging local brain fallback"
+  copy_brain_payload "$RES/brain"
 
-echo "==> Installing production brain dependencies"
-pushd "$RES/brain" >/dev/null
-npm install --omit=dev
-popd >/dev/null
+  echo "==> Installing production brain dependencies"
+  pushd "$RES/brain" >/dev/null
+  npm install --omit=dev
+  popd >/dev/null
 
-echo "==> Bundling Node runtime"
-NODE_BIN="$(command -v node)"
-mkdir -p "$RES/brain/node"
-cp "$NODE_BIN" "$RES/brain/node/node"
-chmod +x "$RES/brain/node/node"
+  echo "==> Bundling Node runtime"
+  mkdir -p "$RES/brain/node"
+  if [ -z "$NODE_VERSION" ]; then
+    NODE_VERSION="$(node -p "process.versions.node")"
+  fi
+  for arch in $(node_pkg_arches); do
+    bundle_node_arch "$arch"
+  done
+  HOST_NODE_ARCH="$(host_arch)"
+  if [ -x "$RES/brain/node/darwin-$HOST_NODE_ARCH/node" ]; then
+    cp "$RES/brain/node/darwin-$HOST_NODE_ARCH/node" "$RES/brain/node/node"
+  else
+    cp "$(command -v node)" "$RES/brain/node/node"
+  fi
+  chmod +x "$RES/brain/node/node"
+
+  echo "==> Staging architecture-specific brain bundles"
+  for arch in $(node_pkg_arches); do
+    ARCH_BRAIN="$RES/brain-darwin-$arch"
+    copy_brain_payload "$ARCH_BRAIN"
+    install_brain_deps_for_arch "$ARCH_BRAIN" "$arch"
+    mkdir -p "$ARCH_BRAIN/node"
+    cp "$RES/brain/node/darwin-$arch/node" "$ARCH_BRAIN/node/node"
+    chmod +x "$ARCH_BRAIN/node/node"
+  done
+fi
 
 cat > "$OUT/Install-Marrow.command" <<'INSTALL'
 #!/usr/bin/env bash
@@ -249,6 +366,89 @@ echo "To delete user settings too, run: rm -rf \"$HOME/.marrow\""
 read -r -p "Press Enter to close..."
 UNINSTALL
 
+cat > "$OUT/Diagnose-Marrow.command" <<'DIAGNOSE'
+#!/usr/bin/env bash
+set -u
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+APP="${1:-}"
+if [ -z "$APP" ]; then
+  if [ -d "$DIR/Marrow.app" ]; then
+    APP="$DIR/Marrow.app"
+  elif [ -d "/Applications/Marrow.app" ]; then
+    APP="/Applications/Marrow.app"
+  elif [ -d "$HOME/Applications/Marrow.app" ]; then
+    APP="$HOME/Applications/Marrow.app"
+  else
+    APP="/Applications/Marrow.app"
+  fi
+fi
+
+echo "Marrow macOS diagnostics"
+echo "========================"
+echo "Date: $(date)"
+echo "macOS: $(sw_vers -productVersion 2>/dev/null || true)"
+echo "Machine: $(uname -m)"
+echo "App: $APP"
+echo
+
+if [ ! -d "$APP" ]; then
+  echo "ERROR: Marrow.app not found."
+  read -r -p "Press Enter to close..."
+  exit 1
+fi
+
+echo "App executable:"
+file "$APP/Contents/MacOS/Marrow" 2>/dev/null || echo "missing"
+echo
+echo "Cloud brain mode:"
+echo "Production packages do not bundle or start Node."
+echo
+echo "Bundled Node runtimes:"
+for node in \
+  "$APP/Contents/Resources/brain/node/node" \
+  "$APP/Contents/Resources/brain/node/darwin-x64/node" \
+  "$APP/Contents/Resources/brain/node/darwin-arm64/node"; do
+  if [ -x "$node" ]; then
+    file "$node"
+    "$node" --version 2>/dev/null || true
+  else
+    echo "missing or not executable: $node"
+  fi
+done
+echo
+
+echo "Packaged brain server:"
+ls -l "$APP/Contents/Resources/brain/dist/server.js" "$APP/Contents/Resources/brain/dist/brain/src/server.js" 2>/dev/null || true
+ls -ld "$APP/Contents/Resources/brain-darwin-x64" "$APP/Contents/Resources/brain-darwin-arm64" 2>/dev/null || true
+ls -l "$APP/Contents/Resources/brain-darwin-x64/node/node" "$APP/Contents/Resources/brain-darwin-arm64/node/node" 2>/dev/null || true
+echo
+
+if ! pgrep -x Marrow >/dev/null 2>&1; then
+  echo "Marrow is not running. Opening it for a startup test..."
+  open "$APP"
+  sleep 6
+fi
+
+echo "Running processes:"
+pgrep -fl "Marrow|node.*marrow|node.*server.js" || true
+echo
+echo "Brain port:"
+if nc -z 127.0.0.1 7700 >/dev/null 2>&1; then
+  echo "Local fallback is listening on ws://localhost:7700"
+else
+  echo "No local fallback brain is listening. This is expected for cloud-only packages."
+fi
+echo
+echo "~/.marrow/macos.log tail:"
+tail -n 80 "$HOME/.marrow/macos.log" 2>/dev/null || echo "no macos.log"
+echo
+echo "~/.marrow/brain-macos.log tail:"
+tail -n 120 "$HOME/.marrow/brain-macos.log" 2>/dev/null || echo "no brain-macos.log"
+echo
+read -r -p "Press Enter to close..."
+DIAGNOSE
+
 cat > "$OUT/instructions.txt" <<'README'
 Marrow for macOS - quick start
 ==============================
@@ -262,9 +462,9 @@ Recommended install from the DMG
 1. Open Marrow-macos.dmg.
 2. Drag Marrow.app to Applications, or double-click Install-Marrow.command.
 3. If macOS blocks it, Control-click Marrow.app, choose Open, then confirm.
-4. On first launch, fill in at least one model provider key in Settings.
+4. Open Settings from the menu-bar icon and sign in to Marrow Cloud.
 5. Use Control+Option+Space as push-to-talk. Release the keys when done speaking.
-6. Use the Marrow menu-bar icon for Settings, Privacy Permissions, or Quit.
+6. Use the Marrow menu-bar island/icon for Settings, Privacy Permissions, or Quit.
 
 Permissions
 -----------
@@ -278,12 +478,16 @@ Grant these in System Settings > Privacy & Security:
 What to configure
 -----------------
 
-Required for the agent:
+Normal users should not need API keys. Marrow Cloud provides hosted models and
+voice after sign-in and email verification.
+
+Only configure provider keys if you specifically want bring-your-own-provider
+mode:
 
 - OpenAI API key, Anthropic API key, OpenRouter API key, Gemini key, DeepSeek key,
   Groq key, Mistral key, or local Ollama.
-- DEFAULT_MODEL controls cheap/background work. Example: gpt-4o-mini.
-- AGENT_MODEL controls Marrow's main agent. Example: gpt-4o or another strong model.
+- DEFAULT_MODEL controls cheap/background work.
+- AGENT_MODEL controls Marrow's main agent.
 - OLLAMA_BASE_URL can point at a local Ollama server, usually http://localhost:11434.
 
 Recommended for voice:
@@ -313,13 +517,13 @@ Personal instructions are stored at:
   ~/.marrow/custom_capabilities.md
 
 After changing Settings while Marrow is already running, quit and reopen Marrow so
-the local brain reloads the updated environment.
+the cloud connection reloads the updated device session.
 
 Security notes
 --------------
 
 - Do not share a zip or dmg that already contains your own .env or API keys.
-- Marrow runs locally and listens on ws://localhost:7700.
+- Marrow connects to Marrow Cloud by default.
 - Email sends, calendar writes, external messages, purchases, deletes, and other
   sensitive actions should require explicit review before they happen.
 
@@ -328,16 +532,20 @@ Troubleshooting
 
 - If Marrow does not start, check:
   ~/.marrow/macos.log
+  ~/.marrow/brain-macos.log
+- Or run Diagnose-Marrow.command from the DMG/build folder and send the output.
 - If voice does not work, confirm Microphone permission and Deepgram/OpenAI key.
 - If screen understanding or clicking does not work, confirm Screen Recording and
   Accessibility permissions, then quit and reopen Marrow.
 - If macOS says the app is damaged or cannot be opened, run:
   xattr -dr com.apple.quarantine /Applications/Marrow.app
+- The DMG is intended to be universal for Intel and Apple Silicon. If it only
+  works on the Mac that built it, rebuild with MARROW_MACOS_ARCHES=universal.
 README
 cp "$OUT/instructions.txt" "$OUT/README.txt"
 sed -i '' "s/Version: \\\$VERSION/Version: $VERSION/" "$OUT/instructions.txt" "$OUT/README.txt"
 sed -i '' "s/Channel: \\\$CHANNEL/Channel: $CHANNEL/" "$OUT/instructions.txt" "$OUT/README.txt"
-chmod +x "$OUT/Install-Marrow.command" "$OUT/Uninstall-Marrow.command"
+chmod +x "$OUT/Install-Marrow.command" "$OUT/Uninstall-Marrow.command" "$OUT/Diagnose-Marrow.command"
 
 echo "==> Signing app"
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"
@@ -353,7 +561,7 @@ fi
 
 echo "==> Creating zip"
 pushd "$OUT" >/dev/null
-zip -qry "$(basename "$ZIP")" "Marrow.app" "Install-Marrow.command" "Uninstall-Marrow.command" "instructions.txt" "README.txt"
+zip -qry "$(basename "$ZIP")" "Marrow.app" "Install-Marrow.command" "Uninstall-Marrow.command" "Diagnose-Marrow.command" "instructions.txt" "README.txt"
 popd >/dev/null
 cp "$ZIP" "$LATEST_ZIP"
 
@@ -410,6 +618,7 @@ mkdir -p "$DMG_ROOT"
 cp -R "$APP" "$DMG_ROOT/Marrow.app"
 cp "$OUT/Install-Marrow.command" "$DMG_ROOT/Install-Marrow.command"
 cp "$OUT/Uninstall-Marrow.command" "$DMG_ROOT/Uninstall-Marrow.command"
+cp "$OUT/Diagnose-Marrow.command" "$DMG_ROOT/Diagnose-Marrow.command"
 cp "$OUT/instructions.txt" "$DMG_ROOT/instructions.txt"
 cp "$OUT/README.txt" "$DMG_ROOT/README.txt"
 ln -s /Applications "$DMG_ROOT/Applications"

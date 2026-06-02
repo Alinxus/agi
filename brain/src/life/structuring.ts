@@ -1,10 +1,12 @@
 import {
   createActionItem,
+  createGoal,
   createStructuredConversation,
   listGoals,
   updateGoalProgress,
   type StructuredConversationRecord,
 } from "../spine/db.js"
+import { appendFact } from "../memory/facts.js"
 
 export interface ConversationStructure {
   title: string
@@ -70,6 +72,42 @@ export function saveStructuredConversation(input: {
   return { conversationId, structure, actionItemIds }
 }
 
+export function autoCaptureLifeTurn(input: {
+  userText: string
+  assistantText: string
+  source: StructuredConversationRecord["source"]
+  persistMemory?: boolean
+}): { conversationId: string; actionItemIds: string[]; goalIds: string[] } | null {
+  const transcript = [
+    `User: ${input.userText.trim()}`,
+    `Marrow: ${input.assistantText.trim()}`,
+  ].join("\n")
+  const structure = structureConversationText(transcript)
+  const goalCandidates = extractGoalCandidates(input.userText)
+  const shouldCapture = !structure.discarded ||
+    structure.actionItems.length > 0 ||
+    structure.events.length > 0 ||
+    goalCandidates.length > 0
+  if (!shouldCapture) return null
+
+  const saved = saveStructuredConversation({ source: input.source, transcript })
+  const goalIds = goalCandidates.map((goal) => createGoal({
+    title: goal,
+    kind: "numeric",
+    targetValue: 1,
+    currentValue: 0,
+    unit: "",
+    active: true,
+    reasoning: "auto-captured from conversation",
+  }))
+  if (input.persistMemory !== false) {
+    for (const goal of goalCandidates) {
+      appendFact(`User has an active goal: ${goal}.`, { source: "life_auto_capture", confidence: structure.confidence })
+    }
+  }
+  return { conversationId: saved.conversationId, actionItemIds: saved.actionItemIds, goalIds }
+}
+
 export function updateGoalsFromText(text: string): Array<{ goalId: string; title: string; oldValue: number; newValue: number }> {
   const updates: Array<{ goalId: string; title: string; oldValue: number; newValue: number }> = []
   const lower = text.toLowerCase()
@@ -93,6 +131,20 @@ export function updateGoalsFromText(text: string): Array<{ goalId: string; title
     }
   }
   return updates
+}
+
+function extractGoalCandidates(text: string): string[] {
+  const matches = [
+    ...text.matchAll(/\b(?:my goal is|goal is|i want to|i need to|i'm trying to|i am trying to)\s+([^.\n;]{6,100})/gi),
+  ].map((m) => cleanGoal(m[1] ?? ""))
+  return unique(matches).slice(0, 3)
+}
+
+function cleanGoal(text: string): string {
+  return text
+    .replace(/\b(?:today|tomorrow|this week|this month)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
 }
 
 function inferCategory(text: string): string {

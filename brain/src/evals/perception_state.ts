@@ -88,6 +88,40 @@ const cases = [
       return state.mode === "blind" || state.mode === "low_context"
     },
   },
+  {
+    name: "stale-visible-text-lowers-confidence",
+    run: () => {
+      resetSceneModel(); resetWorkingContext(); resetPerceptionState()
+      const old = signal("screen_ocr", "Checkout page submit payment button", -10 * 60_000)
+      const s = snapshot({
+        focusedApp: "Chrome",
+        windowTitle: "Checkout",
+        screenOcrText: old.value,
+        recentSignals: [old],
+      })
+      const state = reduce(s, signal("window_title", s.windowTitle))
+      return !state.coverage.ocr &&
+        state.blindSpots.includes("visible text is stale") &&
+        state.confidence < 0.55
+    },
+  },
+  {
+    name: "disagreeing-visual-sources-are-called-out",
+    run: () => {
+      resetSceneModel(); resetWorkingContext(); resetPerceptionState()
+      const win = "Invoice total due tomorrow vendor account payable remittance address"
+      const ocr = "Video timeline color grade clip saturation lift gamma gain waveform"
+      const s = snapshot({
+        focusedApp: "Preview",
+        windowTitle: "Invoice.pdf",
+        windowText: win,
+        screenOcrText: ocr,
+        recentSignals: [signal("window_text", win), signal("screen_ocr", ocr)],
+      })
+      const state = reduce(s, signal("screen_ocr", s.screenOcrText))
+      return state.blindSpots.includes("visible text sources disagree")
+    },
+  },
 ]
 
 let failures = 0

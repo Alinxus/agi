@@ -180,6 +180,14 @@ function verifyToolResult(
   }
 
   const evidence = inferVerificationEvidence(name, input, result)
+  const screenChange = screenChangeStatus(result)
+  if (screenChange === false) {
+    return {
+      status: "needs_verification",
+      evidence,
+      next: "No visible screen change was detected. Inspect the screen, choose a more precise selector/grid cell, or try a different control path.",
+    }
+  }
   const needsDeepVerification =
     contract.riskTier !== "low" ||
     contract.sideEffects.length > 0 ||
@@ -208,12 +216,30 @@ function inferVerificationEvidence(name: string, input: Record<string, unknown>,
   if (typeof data["id"] === "string") evidence.add(`id: ${data["id"]}`)
   if (typeof data["task_id"] === "string") evidence.add(`task id: ${data["task_id"]}`)
   if (name === "browser_use" && typeof data["result"] === "string") evidence.add(`browser result: ${String(data["result"]).slice(0, 240)}`)
+  const verification = data["verification"] && typeof data["verification"] === "object"
+    ? data["verification"] as Record<string, unknown>
+    : null
+  if (verification) {
+    if (verification["changed"] === true) evidence.add("visible screen changed after action")
+    if (verification["changed"] === false) evidence.add("no visible screen change detected after action")
+    if (typeof verification["next"] === "string") evidence.add(String(verification["next"]).slice(0, 180))
+  }
+  if (data["browserState"]) evidence.add("browser state updated")
   if (name === "browser_use_setup" && data["health"]) evidence.add("browser-use setup returned health report")
   if (name === "stage_artifact" && typeof data["path"] === "string") evidence.add("staged artifact path returned")
   if (name === "run_tests" || name === "get_diagnostics") evidence.add("diagnostic tool completed")
   if (name === "run_shell" && /(?:test|tsc|build|lint|check|diagnostic)/i.test(String(input["command"] ?? input["cmd"] ?? ""))) evidence.add("verification command executed")
   if (isReadOnlyTool(name)) evidence.add("read-only observation completed")
   return [...evidence]
+}
+
+function screenChangeStatus(result: ToolResult): boolean | null {
+  const data = result.data && typeof result.data === "object" ? result.data as Record<string, unknown> : {}
+  const verification = data["verification"] && typeof data["verification"] === "object"
+    ? data["verification"] as Record<string, unknown>
+    : null
+  if (!verification || typeof verification["changed"] !== "boolean") return null
+  return verification["changed"]
 }
 
 function inferRuntimeEffects(name: string, input: Record<string, unknown>, result: ToolResult): string[] {

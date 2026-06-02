@@ -68,20 +68,22 @@ export class RealtimeSTT {
   private closed = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null
+  private pendingFinalTranscript = ""
+  private pendingFinalTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(handler: TranscriptHandler) {
     this.handler = handler
   }
 
   async connect(): Promise<void> {
-    if (!config.deepgramApiKey && !(config.deepgramUseCloud && config.marrowCloudToken)) {
+    if (!config.deepgramApiKey && !(config.deepgramUseCloud && hasMarrowCloudDeviceSession())) {
       throw new Error("DEEPGRAM_API_KEY not set — cannot start STT")
     }
     return this._connect()
   }
 
   private async _connect(): Promise<void> {
-    const useCloud = config.deepgramUseCloud && !!config.marrowCloudToken
+    const useCloud = config.deepgramUseCloud && hasMarrowCloudDeviceSession()
     const authHeader = useCloud
       ? `Bearer ${config.marrowCloudToken}`
       : `Token ${config.deepgramApiKey}`
@@ -92,6 +94,7 @@ export class RealtimeSTT {
         smart_format: "true",
         interim_results: "true",
         endpointing: "300",
+        utterance_end_ms: "1000",
         vad_events: "true",
         encoding: "linear16",
         sample_rate: "24000",
@@ -104,7 +107,12 @@ export class RealtimeSTT {
         : `wss://api.deepgram.com/v1/listen?${params.toString()}`
       const ws = new WebSocket(
         endpoint,
-        { headers: { Authorization: authHeader } }
+        {
+          headers: {
+            Authorization: authHeader,
+            ...(useCloud && config.marrowCloudDeviceSecret ? { "x-marrow-device-secret": config.marrowCloudDeviceSecret } : {}),
+          },
+        }
       )
 
       this.ws = ws
@@ -153,11 +161,13 @@ export class RealtimeSTT {
 
     // VAD speech events
     if (type === "SpeechStarted") {
+      this.clearPendingFinal()
       this.handler({ type: "speech_started" })
       return
     }
     if (type === "UtteranceEnd") {
       this.handler({ type: "speech_stopped" })
+      this.flushPendingFinal()
       return
     }
 
@@ -171,8 +181,14 @@ export class RealtimeSTT {
       const isFinal = !!(msg["is_final"])
       const speechFinal = !!(msg["speech_final"])
 
-      if (isFinal || speechFinal) {
-        this.handler({ type: "final", text: transcript.trim() })
+      if (speechFinal) {
+        const finalText = mergeTranscripts(this.pendingFinalTranscript, transcript)
+        this.clearPendingFinal()
+        this.handler({ type: "final", text: finalText })
+      } else if (isFinal) {
+        this.pendingFinalTranscript = mergeTranscripts(this.pendingFinalTranscript, transcript)
+        this.armPendingFinalFlush()
+        this.handler({ type: "delta", text: transcript })
       } else {
         this.handler({ type: "delta", text: transcript })
       }
@@ -196,9 +212,39 @@ export class RealtimeSTT {
     this.closed = true
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer)
+    this.clearPendingFinal()
     try { this.ws?.close() } catch { /* ignore */ }
     this.ws = null
   }
+
+  private armPendingFinalFlush(): void {
+    if (this.pendingFinalTimer) clearTimeout(this.pendingFinalTimer)
+    this.pendingFinalTimer = setTimeout(() => this.flushPendingFinal(), 1200)
+  }
+
+  private flushPendingFinal(): void {
+    const text = this.pendingFinalTranscript.trim()
+    this.clearPendingFinal()
+    if (text) this.handler({ type: "final", text })
+  }
+
+  private clearPendingFinal(): void {
+    this.pendingFinalTranscript = ""
+    if (this.pendingFinalTimer) {
+      clearTimeout(this.pendingFinalTimer)
+      this.pendingFinalTimer = null
+    }
+  }
+}
+
+function mergeTranscripts(left: string, right: string): string {
+  const a = left.replace(/\s+/g, " ").trim()
+  const b = right.replace(/\s+/g, " ").trim()
+  if (!a) return b
+  if (!b) return a
+  if (b.startsWith(a)) return b
+  if (a.endsWith(b)) return a
+  return `${a} ${b}`
 }
 
 // ── Whisper real-time-ish STT (VAD-based, OpenAI key only) ───────────────────
@@ -338,4 +384,8 @@ function buildWav(pcm: Buffer, sampleRate = 24000): Buffer {
   h.writeUInt32LE((sr * ch * bps) / 8, 28); h.writeUInt16LE((ch * bps) / 8, 32)
   h.writeUInt16LE(bps, 34); h.write("data", 36); h.writeUInt32LE(pcm.length, 40)
   return Buffer.concat([h, pcm])
+}
+
+function hasMarrowCloudDeviceSession(): boolean {
+  return !!(config.marrowCloudToken && config.marrowCloudDeviceSecret)
 }

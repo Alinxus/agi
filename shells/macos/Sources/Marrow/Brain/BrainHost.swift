@@ -6,28 +6,51 @@ public final class BrainHost {
     public static let shared = BrainHost()
 
     private var process: Process?
+    private var processLogHandle: FileHandle?
 
     public func ensureStarted(log: ((String) -> Void)? = nil) async {
+        #if !DEBUG
+        log?("Cloud brain mode enabled; local Node brain will not be started.")
+        stopOwnedBrain()
+        return
+        #endif
         if await isListening() { return }
 
         let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
         let resourceDir = Bundle.main.resourceURL ?? bundleDir
 
-        let packagedServers = [
-            resourceDir.appendingPathComponent("brain/dist/server.js"),
-            resourceDir.appendingPathComponent("brain/dist/brain/src/server.js"),
-            bundleDir.appendingPathComponent("brain/dist/server.js"),
-            bundleDir.appendingPathComponent("brain/dist/brain/src/server.js"),
+        log?("BrainHost bundleDir=\(bundleDir.path) resourceDir=\(resourceDir.path) arch=\(Self.runtimeArch)")
+
+        let packagedBrainRoots = [
+            resourceDir.appendingPathComponent("brain-darwin-\(Self.runtimeArch)"),
+            resourceDir.appendingPathComponent("brain"),
+            bundleDir.appendingPathComponent("brain-darwin-\(Self.runtimeArch)"),
+            bundleDir.appendingPathComponent("brain"),
         ]
 
-        if let server = packagedServers.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            let packagedNode = resourceDir.appendingPathComponent("brain/node/node")
+        if let brainRoot = packagedBrainRoots.first(where: { root in
+            FileManager.default.fileExists(atPath: root.appendingPathComponent("dist/server.js").path)
+                || FileManager.default.fileExists(atPath: root.appendingPathComponent("dist/brain/src/server.js").path)
+        }) {
+            let packagedServers = [
+                brainRoot.appendingPathComponent("dist/server.js"),
+                brainRoot.appendingPathComponent("dist/brain/src/server.js"),
+            ]
+            let server = packagedServers.first(where: { FileManager.default.fileExists(atPath: $0.path) })!
+            let archNode = brainRoot.appendingPathComponent("node/darwin-\(Self.runtimeArch)/node")
+            let packagedNode = brainRoot.appendingPathComponent("node/node")
             let siblingNode = bundleDir.appendingPathComponent("node/node")
-            let node = FileManager.default.fileExists(atPath: packagedNode.path)
-                ? packagedNode.path
-                : FileManager.default.fileExists(atPath: siblingNode.path)
-                    ? siblingNode.path
-                    : "/usr/bin/env"
+            let node: String
+            if FileManager.default.isExecutableFile(atPath: archNode.path) {
+                node = archNode.path
+            } else if FileManager.default.isExecutableFile(atPath: packagedNode.path) {
+                node = packagedNode.path
+            } else if FileManager.default.isExecutableFile(atPath: siblingNode.path) {
+                node = siblingNode.path
+            } else {
+                node = "/usr/bin/env"
+            }
+            log?("Using brainRoot=\(brainRoot.path) server=\(server.path) node=\(node)")
             let args = node == "/usr/bin/env" ? ["node", server.path] : [server.path]
             start(executable: node, arguments: args, cwd: server.deletingLastPathComponent(), log: log)
             await waitForBrain(log: log)
@@ -43,6 +66,8 @@ public final class BrainHost {
     public func stopOwnedBrain() {
         process?.terminate()
         process = nil
+        try? processLogHandle?.close()
+        processLogHandle = nil
     }
 
     private func start(executable: String, arguments: [String], cwd: URL, log: ((String) -> Void)?) {
@@ -51,14 +76,47 @@ public final class BrainHost {
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
         proc.currentDirectoryURL = cwd
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        let output = Self.openBrainLog()
+        processLogHandle = output
+        proc.standardOutput = output ?? FileHandle.nullDevice
+        proc.standardError = output ?? FileHandle.nullDevice
+        proc.terminationHandler = { process in
+            Task { @MainActor in
+                log?("Brain exited status=\(process.terminationStatus) reason=\(process.terminationReason.rawValue)")
+            }
+        }
         do {
             try proc.run()
             process = proc
         } catch {
             log?("Brain start failed: \(error.localizedDescription)")
         }
+    }
+
+    private static var runtimeArch: String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x64"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    private static func openBrainLog() -> FileHandle? {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".marrow", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("brain-macos.log")
+        if !FileManager.default.fileExists(atPath: path.path) {
+            FileManager.default.createFile(atPath: path.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: path) else { return nil }
+        try? handle.seekToEnd()
+        let header = "\n[\(Date())] Starting Marrow brain\n"
+        if let data = header.data(using: .utf8) {
+            try? handle.write(contentsOf: data)
+        }
+        return handle
     }
 
     private func waitForBrain(log: ((String) -> Void)?) async {

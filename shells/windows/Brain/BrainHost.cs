@@ -12,7 +12,9 @@ public static class BrainHost
 
     public static async Task EnsureStartedAsync(Action<string>? log = null)
     {
+#if DEBUG
         if (await IsListeningAsync()) return;
+        StopLocalMarrowHelpers(log);
 
         var baseDir = AppContext.BaseDirectory;
         var packagedServer = FirstExisting(
@@ -39,6 +41,12 @@ public static class BrainHost
             Start("npm.cmd", "run start", devBrainDir, log);
             await WaitForBrainAsync(log);
         }
+#else
+        log?.Invoke("Cloud brain mode enabled; local Node brain will not be started.");
+        StopOwnedBrain();
+        StopLocalMarrowHelpers(log);
+        await Task.CompletedTask;
+#endif
     }
 
     private static string? FirstExisting(params string[] paths)

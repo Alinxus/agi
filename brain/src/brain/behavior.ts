@@ -32,17 +32,27 @@ class BehaviorController {
   setAttentionFilter(mode: AttentionFilter): void { this.attentionFilter = mode }
 
   hasTriggerWord(text: string): boolean {
-    const lower = text.toLowerCase()
-    return this.triggerWords.some((w) => lower.includes(w))
+    return this.triggerWords.some((w) => this.triggerRegex(w, true).test(text) || this.addressedTriggerRegex(w).test(text))
   }
 
   stripTriggerWord(text: string): string {
     let cleaned = text.trim()
     for (const trigger of [...this.triggerWords].sort((a, b) => b.length - a.length)) {
-      const escaped = trigger.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")
-      cleaned = cleaned.replace(new RegExp(`^\\s*(?:${escaped})\\s*[:,\\-]?\\s*`, "i"), "")
+      cleaned = cleaned.replace(this.triggerRegex(trigger, true), "")
+        .replace(/^\s*[:,\-]?\s*/, "")
     }
     return cleaned.trim() || text.trim()
+  }
+
+  private triggerRegex(trigger: string, anchored = false): RegExp {
+    const escaped = trigger.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")
+    const prefix = anchored ? "^\\s*" : "(?:^|[^a-z0-9])"
+    return new RegExp(`${prefix}(?:${escaped})(?=$|[^a-z0-9])`, "i")
+  }
+
+  private addressedTriggerRegex(trigger: string): RegExp {
+    const escaped = trigger.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")
+    return new RegExp(`(?:^|[^a-z0-9])(?:(?:hey|ok|okay|yo)\\s+(?:${escaped})(?=$|[^a-z0-9])|(?:${escaped})\\s*,)`, "i")
   }
 
   startConversationHold(sec = 75, reason = "voice conversation"): void {
@@ -63,7 +73,7 @@ class BehaviorController {
 
   isConversationEndCommand(text: string): boolean {
     const cleaned = this.stripTriggerWord(text).toLowerCase().replace(/[.!?]+$/g, "").trim()
-    return /^(?:that'?s all|never mind|stop listening|stop talking|go quiet|mute|bye|goodbye|thanks(?:,|\s+)?(?:that'?s all)?|i'?m good)$/.test(cleaned)
+    return /^(?:that'?s all|never mind|bye|goodbye|thanks(?:,|\s+)?(?:that'?s all)?|i'?m good)$/.test(cleaned)
   }
 
   shouldProcessTranscription(text: string): boolean {
@@ -78,7 +88,11 @@ class BehaviorController {
     if (!cleaned) return false
     if (/\b(?:send|email|delete|remove|buy|pay|purchase|submit|publish|post|call|message|deploy|transfer)\b/.test(cleaned)) return false
     if (/^(?:open|launch|start|focus|switch to)\s+[a-z0-9][a-z0-9 ._-]{1,40}$/.test(cleaned)) return true
-    if (/^(?:stop|pause|be quiet|mute|snooze|stop talking|stop listening)$/.test(cleaned)) return true
+    if (/^(?:play|pause|play pause|toggle music|toggle playback|pause music|resume music|next|next song|next track|skip|skip song|previous|prev|previous song|previous track)$/.test(cleaned)) return true
+    if (/^(?:volume|system volume)\s+\d{1,3}$/.test(cleaned)) return true
+    if (/^(?:mute|mute volume|volume off|stop|pause|be quiet|go quiet|mute yourself|mute marrow|snooze|stop talking|stop listening|talk again|unmute yourself)$/.test(cleaned)) return true
+    if (/^(?:only respond to marrow|attention directed|wake word only|listen to everything|attention all|always listen)$/.test(cleaned)) return true
+    if (/^(?:system info|system status|computer status|laptop status|battery status|wifi status|network status)$/.test(cleaned)) return true
     return false
   }
 
@@ -91,7 +105,6 @@ class BehaviorController {
 
   addToPassiveBuffer(text: string): void {
     this.passiveBuffer.push(text)
-    if (Date.now() >= this.passiveUntil) this.passiveActive = false
   }
 
   isPassiveExpired(): boolean {

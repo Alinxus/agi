@@ -32,9 +32,14 @@ public sealed class AudioCapture : IDisposable
 
         _pushToTalkActive = active;
         if (active)
+        {
+            AudioPlayer.Stop();
             _current?.StartRecordingSession();
+        }
         else
+        {
             _current?.StopRecordingSession();
+        }
 
         ListeningStateChanged?.Invoke(active);
         _ = BrainClient.Instance.SendVoiceInputStateAsync(active);

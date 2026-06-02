@@ -28,6 +28,7 @@ const badResult: AgentResult = {
   steps: 1,
   history: [],
   toolsUsed: [],
+  toolEvidence: [],
 }
 
 const goodResult: AgentResult = {
@@ -35,6 +36,7 @@ const goodResult: AgentResult = {
   steps: 4,
   history: [],
   toolsUsed: ["code_search", "read_file", "run_tests"],
+  toolEvidence: [],
 }
 
 const badCritique = critiqueCompletion(frame, badResult)

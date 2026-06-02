@@ -52,7 +52,7 @@ public partial class SettingsWindow : Window
     {
         var values = ReadEnv();
         var hasHostedKey =
-            HasValue(values, "MARROW_CLOUD_TOKEN") ||
+            HasCloudDeviceSession(values) ||
             HasValue(values, "OPENAI_API_KEY") ||
             HasValue(values, "ANTHROPIC_API_KEY") ||
             HasValue(values, "OPENROUTER_API_KEY") ||
@@ -68,9 +68,19 @@ public partial class SettingsWindow : Window
         var values = ReadEnv();
         if (values.TryGetValue("MARROW_CLOUD_API_URL", out var cloudUrl)) MarrowCloudApiUrlBox.Text = cloudUrl;
         if (values.TryGetValue("MARROW_CLOUD_TOKEN", out var cloudToken)) MarrowCloudTokenBox.Password = cloudToken;
-        PlanStatusText.Text = HasValue(values, "MARROW_CLOUD_TOKEN")
-            ? "Signed in. Hosted Marrow Cloud services are available when your plan allows them."
-            : "Local/free mode. Sign in with Firebase to use hosted Marrow Cloud services.";
+        var hasCloudToken = HasValue(values, "MARROW_CLOUD_TOKEN");
+        var hasCloudDeviceSession = HasCloudDeviceSession(values);
+        ApplyAccountState(hasCloudDeviceSession);
+        if (hasCloudToken && !hasCloudDeviceSession)
+        {
+            PlanStatusText.Text = "Cloud session needs refresh. Sign in again to bind this desktop securely.";
+            ModeBadgeText.Text = "Cloud sign-in refresh needed";
+            SignInCloudButton.Content = "Refresh sign-in";
+        }
+        else if (hasCloudDeviceSession)
+        {
+            _ = RefreshCloudPlanStatusAsync();
+        }
         if (values.TryGetValue("OPENAI_API_KEY", out var openAi)) OpenAiKeyBox.Password = openAi;
         if (values.TryGetValue("ANTHROPIC_API_KEY", out var anthropic)) AnthropicKeyBox.Password = anthropic;
         if (values.TryGetValue("OPENROUTER_API_KEY", out var openRouter)) OpenRouterKeyBox.Password = openRouter;
@@ -107,7 +117,7 @@ public partial class SettingsWindow : Window
             AgentModelBox.Text = agentModel;
         if (values.TryGetValue("DEEPGRAM_TTS", out var dgTts))
             DeepgramTtsBox.IsChecked = dgTts == "1" || dgTts.Equals("true", StringComparison.OrdinalIgnoreCase);
-        else if (HasValue(values, "MARROW_CLOUD_TOKEN"))
+        else if (HasCloudDeviceSession(values))
             DeepgramTtsBox.IsChecked = true;
         MemoryCloudSyncBox.IsChecked = (values.TryGetValue("MARROW_MEMORY_SYNC", out var memorySync) ? memorySync : "local")
             .Equals("cloud", StringComparison.OrdinalIgnoreCase);
@@ -236,6 +246,9 @@ public partial class SettingsWindow : Window
 
             using var startDoc = JsonDocument.Parse(startText);
             var deviceCode = startDoc.RootElement.GetProperty("device_code").GetString() ?? "";
+            var deviceSecret = startDoc.RootElement.TryGetProperty("device_secret", out var secretElement)
+                ? secretElement.GetString() ?? ""
+                : "";
             var verificationUri = startDoc.RootElement.GetProperty("verification_uri").GetString() ?? "";
             var interval = startDoc.RootElement.TryGetProperty("interval", out var intervalElement)
                 ? Math.Max(2, intervalElement.GetInt32())
@@ -259,7 +272,7 @@ public partial class SettingsWindow : Window
                     StatusText.Text = $"Waiting for Firebase sign-in... {attempt * interval}s";
                 }
 
-                var pollPayload = JsonSerializer.Serialize(new { device_code = deviceCode });
+                var pollPayload = JsonSerializer.Serialize(new { device_code = deviceCode, device_secret = deviceSecret });
                 using var pollResponse = await Http.PostAsync(
                     $"{apiUrl}/v1/device/poll",
                     new StringContent(pollPayload, Encoding.UTF8, "application/json"));
@@ -290,10 +303,11 @@ public partial class SettingsWindow : Window
                 }
 
                 MarrowCloudTokenBox.Password = token;
-                SaveCloudTokens(apiUrl, token, refresh);
+                SaveCloudTokens(apiUrl, token, refresh, deviceSecret);
                 DefaultModelBox.Text = "marrow/gpt-4o-mini";
-                AgentModelBox.Text = "marrow/gpt-4o";
-                PlanStatusText.Text = "Signed in with Firebase. Hosted Marrow Cloud services are available when your plan allows them.";
+                AgentModelBox.Text = "marrow/gpt-5.4";
+                ApplyAccountState(true);
+                await RefreshCloudPlanStatusAsync();
                 StatusText.Text = "Signed in with Firebase. Restart Marrow to load hosted model and voice settings.";
                 return;
             }
@@ -343,6 +357,57 @@ public partial class SettingsWindow : Window
         }
     }
 
+    private void ApplyAccountState(bool signedIn)
+    {
+        if (signedIn)
+        {
+            PlanStatusText.Text = "Signed in. Hosted Marrow Cloud services are available under your plan limits.";
+            ModeBadgeText.Text = "Cloud signed in";
+            AccountBadgeText.Text = "Firebase account connected";
+            SignInCloudButton.Content = "Refresh sign-in";
+        }
+        else
+        {
+            PlanStatusText.Text = "Local/free mode. Sign in with Firebase to use hosted Marrow Cloud services.";
+            ModeBadgeText.Text = "Local/free mode";
+            AccountBadgeText.Text = "No account required";
+            SignInCloudButton.Content = "Sign in with Firebase";
+        }
+    }
+
+    private async Task RefreshCloudPlanStatusAsync()
+    {
+        var apiUrl = MarrowCloudApiUrlBox.Text.Trim().TrimEnd('/');
+        var token = MarrowCloudTokenBox.Password.Trim();
+        if (string.IsNullOrWhiteSpace(apiUrl) || string.IsNullOrWhiteSpace(token)) return;
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{apiUrl}/v1/entitlements");
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var res = await Http.SendAsync(req);
+            var body = await res.Content.ReadAsStringAsync();
+            if (!res.IsSuccessStatusCode) return;
+
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var plan = root.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "Marrow Cloud" : "Marrow Cloud";
+            var tier = root.TryGetProperty("hosted_model_tier", out var tierEl) ? tierEl.GetString() ?? "" : "";
+            var model = root.TryGetProperty("hosted_model_default", out var modelEl) ? modelEl.GetString() ?? "" : "";
+            var modelText = string.IsNullOrWhiteSpace(model) ? "" : $" Hosted model: {model}.";
+            var tierText = string.IsNullOrWhiteSpace(tier) ? "" : $" {char.ToUpperInvariant(tier[0])}{tier[1..]} tier.";
+            PlanStatusText.Text = $"Signed in: {plan}.{tierText}{modelText}";
+            if (!string.IsNullOrWhiteSpace(model))
+            {
+                AccountBadgeText.Text = $"Model: {model}";
+            }
+        }
+        catch
+        {
+            // Keep the local signed-in state visible if the network is unavailable.
+        }
+    }
+
     private void OpenConfig_Click(object sender, RoutedEventArgs e)
     {
         Directory.CreateDirectory(ConfigDir);
@@ -385,7 +450,7 @@ public partial class SettingsWindow : Window
         else lines.Add(line);
     }
 
-    private static void SaveCloudTokens(string apiUrl, string accessToken, string refreshToken)
+    private static void SaveCloudTokens(string apiUrl, string accessToken, string refreshToken, string deviceSecret)
     {
         Directory.CreateDirectory(ConfigDir);
         var lines = File.Exists(EnvPath)
@@ -394,6 +459,7 @@ public partial class SettingsWindow : Window
         Upsert(lines, "MARROW_CLOUD_API_URL", apiUrl);
         Upsert(lines, "MARROW_CLOUD_TOKEN", accessToken);
         Upsert(lines, "MARROW_CLOUD_REFRESH_TOKEN", refreshToken);
+        Upsert(lines, "MARROW_CLOUD_DEVICE_SECRET", deviceSecret);
         Upsert(lines, "MARROW_MEMORY_SYNC", "local");
         Upsert(lines, "MARROW_CONVERSATION_SYNC", "local");
         Upsert(lines, "MARROW_TRAINING_OPT_IN", "0");
@@ -401,12 +467,15 @@ public partial class SettingsWindow : Window
         Upsert(lines, "DEEPGRAM_USE_CLOUD", "1");
         Upsert(lines, "DEEPGRAM_TTS", "1");
         Upsert(lines, "DEFAULT_MODEL", "marrow/gpt-4o-mini");
-        Upsert(lines, "AGENT_MODEL", "marrow/gpt-4o");
+        Upsert(lines, "AGENT_MODEL", "marrow/gpt-5.4");
         File.WriteAllLines(EnvPath, lines.Where(l => !string.IsNullOrWhiteSpace(l)));
     }
 
     private static bool HasValue(Dictionary<string, string> values, string key) =>
         values.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value);
+
+    private static bool HasCloudDeviceSession(Dictionary<string, string> values) =>
+        HasValue(values, "MARROW_CLOUD_TOKEN") && HasValue(values, "MARROW_CLOUD_DEVICE_SECRET");
 
     private static bool EnvFlag(Dictionary<string, string> values, string key, bool fallback)
     {
@@ -455,7 +524,7 @@ public partial class SettingsWindow : Window
     {
         if (!string.IsNullOrWhiteSpace(model) && ModelHasAvailableProvider(model, marrowCloudToken, openAiKey))
             return model;
-        if (!string.IsNullOrWhiteSpace(marrowCloudToken)) return "marrow/gpt-4o";
+        if (!string.IsNullOrWhiteSpace(marrowCloudToken)) return "marrow/gpt-5.4";
         if (!string.IsNullOrWhiteSpace(openAiKey)) return string.IsNullOrWhiteSpace(model) ? "gpt-5.4" : model;
         if (!string.IsNullOrWhiteSpace(anthropicKey)) return "claude-sonnet-4-20250514";
         if (!string.IsNullOrWhiteSpace(openRouterKey)) return "openrouter/anthropic/claude-3.5-sonnet";
